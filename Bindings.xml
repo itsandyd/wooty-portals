@@ -1,0 +1,15 @@
+<Bindings>
+    <Binding name="CLICK WootyPortalsNext:LeftButton" header="WOOTYPORTALS" category="ADDONS"/>
+    <Binding name="WOOTYPORTALS_AD" category="ADDONS">
+        WootyPortals.UI.Advertise(keystate)
+    </Binding>
+    <Binding name="CLICK WootyPortalsPortalOrgrimmar:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK WootyPortalsPortalThunderBluff:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK WootyPortalsPortalUndercity:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK WootyPortalsPortalStonard:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK WootyPortalsPortalStormwind:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK WootyPortalsPortalIronforge:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK WootyPortalsPortalDarnassus:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK WootyPortalsPortalTheramore:LeftButton" category="ADDONS"/>
+    <Binding name="CLICK WootyPortalsPortalDalaran:LeftButton" category="ADDONS"/>
+</Bindings>

@@ -1,0 +1,1158 @@
+-- Match.lua: reads a chat line and decides whether it is a portal request
+-- worth an invite. Pure Lua with no game API calls, so it can be tested
+-- outside the client.
+local ADDON, ns = ...
+local Match = {}
+ns.Match = Match
+
+local function set(list)
+    local out = {}
+    for _, word in ipairs(list) do
+        out[word] = true
+    end
+    return out
+end
+
+local SERVICE = set { "port", "portal", "ports", "portals", "porting", "prt", "tele", "teleport", "tp", "protal",
+                      "portla", "pport", "pportal", "porta", "porty", "poratl", "portail", "potral" }
+local STRONG_INTENT = set { "wtb", "lf", "lfm", "need", "needs", "looking", "buying", "buy", "want", "wanting",
+                            "seeking", "paying", "purchasing", "ltb" }
+local SOFT_INTENT = set { "anyone", "any", "can", "could", "pls", "plz", "please", "tip", "tipping", "someone",
+                          "somebody", "?" }
+local SELLER = set { "wts", "selling", "lfw", "offering", "sell" }
+local SELLER_PHRASES = { "tips appreciated", "tips welcome", "portals open", "portal open", "ports open",
+                         "portal service", "port service", "free port", "opening portal", "pst for",
+                         "whisper for", "open for business" }
+-- offers too, but a buyer can say them: "wtb port to any city", "wtb port, 50s for tip",
+-- "can i get water for a tip", "port me to any city pls"
+local OFFER_PHRASES = { "for tips", "for tip", "for a tip", "tips only", "any city", "all cities", "every city",
+                        "any capital", "all capitals", "any major city", "all major cities" }
+-- asking, so the phrase is theirs to say: "pls"; "can i", "could someone" (not "i can make
+-- portals"); "port me", "get me" (not "trade me"); or a question that opens with who is asked
+local OFFER_PLEASE = set { "pls", "plz", "please" }
+local OFFER_CAN = set { "i", "we", "u", "you", "ya", "a", "any", "anyone", "any1", "anybody", "someone", "somebody" }
+local OFFER_ME = set { "get", "give", "take", "send", "inv", "invite", "summon" }
+local OFFER_OPENER = set { "any", "anyone", "any1", "anybody", "someone", "somebody", "can", "could", "who" }
+local OFFER_SUBJECT = set { "anyone", "any1", "anybody", "someone", "somebody", "who", "u", "you", "ya", "does", "do",
+                            "else" } -- "anyone need water?", "anyone need a port?": a mage offering it
+local OFFER_VERB = set { "need", "needs", "want", "wants" }
+local CONTACT = set { "pst", "whisper", "w" }
+local INVITE = set { "inv", "invite", "invite?", "inv?" }
+local DEST_MARK = set { "to", "2", "too", "into", ">" }
+local ORIGIN_MARK = set { "from", "frm", "in", "at", "im", "inside", "@" }
+local JOINER = set { "or", "and", "n" } -- "to tb or uc" names two destinations
+local FILLER = set { "the", "a", "my", "our", "of" }
+-- all a line may hold besides one city to be just that city: "uc pls", "hi, tb please ty", "if?"
+local COURTESY = set { "pls", "plz", "please", "plox", "thanks", "thank", "thx", "ty", "tyvm", "tysm", "tx", "thnx",
+                       "u", "you", "ya", "hi", "hey", "hello", "yo", "?" }
+local BARE_MAX = 6 -- words in a line that is just a city
+
+-- phrase -> { key = cityKey or place name, weak = bool, place = bool }
+local ALIASES = {}
+
+local function addAlias(phrase, entry)
+    phrase = phrase:lower():gsub("'", "")
+    ALIASES[phrase] = entry
+end
+
+for _, city in ipairs(ns.CITIES) do
+    for _, alias in ipairs(city.aliases) do
+        addAlias(alias, { key = city.key })
+    end
+    for _, alias in ipairs(city.weak) do
+        addAlias(alias, { key = city.key, weak = true })
+    end
+end
+-- Places are also stored with spaces removed ("bootybay", "tarrenmill"); two
+-- words that join into one ("winter spring", "un goro") are matched below.
+for _, place in ipairs(ns.PLACES) do
+    addAlias(place, { key = place, place = true })
+    addAlias(place:gsub(" ", ""), { key = place, place = true })
+end
+for short, place in pairs(ns.PLACE_SHORT) do
+    addAlias(short, { key = place, place = true, weak = true })
+end
+
+-- "port to <word>": words that are part of asking, never a place name
+local KNOWN = {}
+for _, group in ipairs({ SERVICE, STRONG_INTENT, SOFT_INTENT, SELLER, CONTACT, INVITE, DEST_MARK, ORIGIN_MARK,
+                         JOINER, FILLER }) do
+    for word in pairs(group) do
+        KNOWN[word] = true
+    end
+end
+-- Everyday words that must never block a request ("port to anywhere", "port
+-- to bank"): a short list of words never judged, not a block list
+local GENERIC_WORDS = { "here", "there", "anywhere", "somewhere", "wherever", "anyplace", "city", "cities", "town",
+                        "capital", "home", "bank", "both", "horde", "alliance", "raid", "quest", "help", "whoever",
+                        "everyone", "dungeon", "instance", "leave", "lazy" }
+local GENERIC = set(GENERIC_WORDS)
+local TO = set { "to", "2", "into", ">" } -- not "too": "port too slow"
+
+-- City spellings with spaces removed, plus a nickname for each two-word name:
+-- its first letter and the second word ("tbluff", "ucity"). Sorted, so a word
+-- always reads the same way.
+local CITY_OF, SPELLINGS = {}, {}
+for phrase, entry in pairs(ALIASES) do
+    if not entry.place and not entry.weak then
+        CITY_OF[phrase:gsub(" ", "")] = entry.key
+        local first, second = phrase:match("^(%a)%a* (%a+)$")
+        if first then
+            CITY_OF[first .. second] = entry.key
+        end
+    end
+end
+for name in pairs(CITY_OF) do
+    SPELLINGS[#SPELLINGS + 1] = name
+end
+table.sort(SPELLINGS)
+
+-- Letters to add, drop or change to turn a into b; limit + 1 if the lengths alone differ by more
+local function distance(a, b, limit)
+    if math.abs(#a - #b) > limit then
+        return limit + 1
+    end
+    local row = {}
+    for j = 0, #b do
+        row[j] = j
+    end
+    for i = 1, #a do
+        local diagonal = row[0]
+        row[0] = i
+        for j = 1, #b do
+            local above = row[j]
+            row[j] = math.min(above + 1, row[j - 1] + 1, diagonal + (a:byte(i) == b:byte(j) and 0 or 1))
+            diagonal = above
+        end
+    end
+    return row[#b]
+end
+
+-- The closest of names to a misspelt word: one letter out, or two when both
+-- have seven letters or more. Only names of five letters or more; short forms
+-- ("uc", "darn", "home") are too easy to hit by accident. sameStart: the
+-- first letter must match, so "moon" isn't "smoon".
+local function near(word, names, sameStart)
+    local best, bestAt
+    for _, name in ipairs(names) do
+        if #name >= 5 and (not sameStart or name:byte() == word:byte()) then
+            local limit = (#word >= 7 and #name >= 7) and 2 or 1
+            local d = distance(word, name, limit)
+            if d <= limit and (not bestAt or d < bestAt) then
+                best, bestAt = name, d
+            end
+        end
+    end
+    return best
+end
+
+-- The city a word means, if any: a misspelling or nickname ("undrcity",
+-- "tbuff"), the start of a name ("under", "orgrim"), or a name with more
+-- after it ("silvermooncity"; the longest name wins)
+local function nearCity(word)
+    local name = near(word, SPELLINGS, true)
+    if not name then
+        for _, spelling in ipairs(SPELLINGS) do
+            if spelling:sub(1, #word) == word then
+                name = spelling
+                break
+            end
+        end
+    end
+    if not name then
+        for _, spelling in ipairs(SPELLINGS) do
+            if #spelling >= 3 and word:sub(1, #spelling) == spelling and #spelling > #(name or "") then
+                name = spelling
+            end
+        end
+    end
+    return name and CITY_OF[name]
+end
+
+local function tokenize(message)
+    local text = " " .. message:lower() .. " "
+    -- drop colour codes and hyperlink wrappers
+    text = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|h", " "):gsub("|r", ""):gsub("|H[^|]*", "")
+    -- "uc-org": one dash between two city names is a route, like "uc->org" (1.2.1)
+    text = text:gsub("(%a+)%s*%-%s*(%a+)", function(a, b)
+        local from, to = ALIASES[a], ALIASES[b]
+        if from and to and not from.place and not to.place and not from.weak and not to.weak and from.key ~= to.key then
+            return a .. " > " .. b
+        end
+    end)
+    text = text:gsub("[%-=]+>", " > "):gsub(">+", " > ")
+    text = text:gsub("'", ""):gsub("%?", " ? "):gsub("@", " @ ")
+    text = text:gsub("[^%w%s>?@]", " ")
+    local words = {}
+    for word in text:gmatch("%S+") do
+        words[#words + 1] = word
+    end
+    return words, text
+end
+
+-- The word before a place, looking past fillers and portal words, so
+-- "to tb or the uc" and "to tb or port uc" still see the "or".
+local function skipBack(words, index)
+    local i = index - 1
+    while i >= 1 and (FILLER[words[i]] or SERVICE[words[i]]) do
+        i = i - 1
+    end
+    return words[i]
+end
+
+local function previousIndex(words, index)
+    local i = index - 1
+    while i >= 1 and FILLER[words[i]] do
+        i = i - 1
+    end
+    return i
+end
+
+-- The city key when the line names one city and holds nothing else but
+-- courtesy, "to" and filler words, weak aliases included; else nil.
+local function bareCity(words)
+    if #words > BARE_MAX then
+        return nil
+    end
+    local key
+    local i = 1
+    while i <= #words do
+        local entry, last = words[i + 1] and ALIASES[words[i] .. " " .. words[i + 1]], i + 1
+        if not entry then
+            entry, last = ALIASES[words[i]], i
+        end
+        if entry then
+            if entry.place or (key and key ~= entry.key) then
+                return nil
+            end
+            key = entry.key
+        elseif not (COURTESY[words[i]] or TO[words[i]] or FILLER[words[i]]) then
+            return nil
+        end
+        i = last + 1
+    end
+    return key
+end
+
+-- Returns a table describing the message:
+--   service, intent, strongIntent, seller, invite : booleans
+--   advert        : an advert or offer for more than a bare sell word ("portals to any
+--                   city for tips"); seller is true too. "anyone selling water?" isn't one.
+--   offer         : "anyone need a port?"; a buyer can say "anyone want to port me", so
+--                   only the mage rule (Match.MageVerdict) reads it
+--   dest          : city key the sender wants to reach
+--   destExplicit  : the destination was marked ("to uc", "uc port")
+--   origin        : city key or place name the sender says they are in
+--   placeDest     : a place with no portal they asked for ("to winterspring")
+--   unknownDest   : the word after "port to" that is no city or place ("auckland")
+--   bare          : the line is just one city, with at most please, thanks or a hello
+--                   ("uc pls", "IF?"): six words at most, nothing else, nowhere they are
+-- close: a whisper or the group's own chat, said to you, where a bare weak
+-- alias ("if pls?", "og plz ty") is the city too; elsewhere it needs a marker.
+-- Your keywords (Settings > Targeting, 1.2.0): extra portal words, extra buy
+-- words and extra names for each city, added to the built-in lists by
+-- Match.SetCustom and taken out again when changed. A word or phrase of two
+-- letters or more; a city name can't be one of the words used in asking.
+local custom = { service = {}, intent = {}, alias = {}, known = {}, phrases = {}, phraseWords = {} }
+local CUSTOM_MIN = 2
+-- words a request uses that no city name may hold
+local NOT_A_CITY = set { "me", "i", "im", "my", "we", "us", "it", "is", "an", "on", "at", "for", "with", "go",
+                         "get", "now", "asap", "ok", "lol", "pst", "need", "port", "plz", "gold", "tip", "tips" }
+
+-- a keyword as the matcher sees words: lower case, no punctuation, single spaces
+local function normalize(word)
+    local text = " " .. (word or ""):lower() .. " "
+    text = text:gsub("'", ""):gsub("[^%w%s]", " ")
+    return (text:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
+end
+Match.Normalize = normalize
+
+-- These names only describe an explicit starting point. An unqualified zone
+-- in chat must not become a destination or a new reason to invite someone.
+local originNames, pickupTowns = {}, {}
+for _, zone in ipairs({
+    "Durotar", "Valley of Trials", "Mulgore", "Elder Rise", "Tirisfal Glades", "Deathknell", "Silverpine Forest", "Elwynn Forest",
+    "Dun Morogh", "Teldrassil", "Westfall", "Loch Modan", "Darkshore", "Redridge Mountains",
+    "Duskwood", "Wetlands", "The Barrens", "Ashenvale", "Stonetalon Mountains",
+    "Thousand Needles", "Hillsbrad Foothills", "Alterac Mountains", "Arathi Highlands",
+    "Stranglethorn Vale", "Swamp of Sorrows", "Dustwallow Marsh", "The Hinterlands",
+    "Searing Gorge", "Burning Steppes", "Blasted Lands", "Deadwind Pass", "Un'Goro Crater",
+    "Western Plaguelands", "Eastern Plaguelands", "Moonglade",
+    "Eversong Woods", "Ghostlands", "Azuremyst Isle", "Bloodmyst Isle",
+    "Hellfire Peninsula", "Zangarmarsh", "Terokkar Forest", "Nagrand", "Blade's Edge Mountains",
+    "Netherstorm", "Shadowmoon Valley", "Isle of Quel'Danas",
+}) do
+    originNames[normalize(zone)] = zone
+end
+for short, zone in pairs({ stv = "Stranglethorn Vale", epl = "Eastern Plaguelands", wpl = "Western Plaguelands",
+    barrens = "The Barrens", hillsbrad = "Hillsbrad Foothills", ungoro = "Un'Goro Crater" }) do
+    originNames[short] = zone
+end
+for _, city in ipairs(ns.CITIES) do
+    for _, zone in ipairs(city.zones) do originNames[normalize(zone)] = city.key end
+end
+
+-- MageCalls registers its supported settlements and inn names at load time.
+function Match.SetPickupTowns(inns)
+    for name, town in pairs(inns) do
+        pickupTowns[normalize(name)] = town
+    end
+    for short, town in pairs({ xroads = "The Crossroads", gadget = "Gadgetzan", menethil = "Menethil Harbor",
+        gromgol = "Grom'gol Base Camp", ["lights hope"] = "Light's Hope Chapel", lhc = "Light's Hope Chapel" }) do
+        if pickupTowns[normalize(town)] then pickupTowns[short] = town end
+    end
+end
+
+local function knownOrigin(name)
+    local entry = ALIASES[name]
+    if entry and not entry.place then return entry.key end
+    return pickupTowns[name] or originNames[name] or (entry and (pickupTowns[entry.key] or entry.key))
+end
+
+local function samePlace(origin, localName)
+    if not localName or localName == "" then return false end
+    local a, b = normalize(origin), normalize(localName)
+    return a == b or (knownOrigin(a) or a) == (knownOrigin(b) or b)
+end
+
+local pickupHeader = "^%s*lf mage pickup %(liminal passage%)"
+
+local function visibleText(message)
+    if message:find("|", 1, true) then
+        return (message:gsub("|H[^|]*|h", ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|[hr]", ""))
+    end
+    return message
+end
+
+-- Only return fields from the Wooty draft grammar. A lead needs both a
+-- supported town and an affirmative resting claim. All headers, including
+-- incomplete edits, are kept out of the city shop independently below.
+function Match.ParsePublicPickup(message)
+    if type(message) ~= "string" then return end
+    local body = visibleText(message):lower():match(pickupHeader .. ":%s*(.-)%s*$")
+    if not body then return end
+    body = body:gsub("%.%s+suggested tip (%d+[gsc])%.?$", ". tip %1")
+    body = body:gsub("%.%s+tip %d+[gsc]%.?$", ""):gsub("%.$", "")
+    local where, service, destination = body:match("^(.-), need a (%a+) to ([%a][%a ']*%a)$")
+    if service ~= "ride" and service ~= "portal" then return end
+    local city = destination and ALIASES[destination]
+    if not city or city.place or city.custom then return end
+    local location = where:match("^resting at ([%a][%a '%-]*)$")
+    local resting = location ~= nil
+    location = location or where:match("^at ([%a][%a '%-]*)$")
+    if not location and where ~= "location unknown" then return end
+    local town
+    if location then
+        local name = normalize(location)
+        if not pickupTowns[name] then name = name:gsub(" inn$", "") end
+        -- Public drafts use shared names. A receiver's personal nickname
+        -- cannot establish the sender's pickup town.
+        if not custom.alias[name] then town = knownOrigin(name) end
+        if not (ns.MageCalls and ns.MageCalls.IsRemoteTown(town)) then town = nil end
+    end
+    return { dest = city.key, town = town, resting = resting }
+end
+
+local explicitMarker = set { "from", "frm", "at", "in", "inside", "@" }
+local chatWords = set { "trade", "general", "lfg", "world", "chat", "group", "party", "channel", "guild",
+    "mage", "mages", "someone", "now", "advance", "front", "person", "return", "time", "minutes", "moment" }
+local placeEnding = set { "village", "camp", "hill", "hills", "valley", "harbor", "harbour", "town", "keep",
+    "forest", "glade", "glades", "ridge", "retreat", "post", "landing", "isle", "crossing", "inn" }
+
+-- Look ahead only through contiguous words. Keep the longest registered
+-- name, so "Grom'gol Base Camp" and "The Barrens" retain their identity.
+local function originAfter(rest, from)
+    local phrase, known, proper = "", nil, true
+    local inferred
+    rest = rest:gsub("^%s*[:%[(]%s*", " ")
+    for n = 1, 4 do
+        local raw, following = rest:match("^%s+([%w']+)(.*)$")
+        if not raw then break end
+        phrase = n == 1 and raw or phrase .. " " .. raw
+        local name = normalize(phrase)
+        known = knownOrigin(name) or knownOrigin((name:gsub("^the ", ""))) or known
+        local word = raw:lower()
+        local connector = n > 1 and (word == "of" or word == "the")
+        proper = proper and (connector or not (KNOWN[word] or GENERIC[word] or COURTESY[word] or NOT_A_CITY[word]
+            or chatWords[word] or custom.phraseWords[word])
+            and (raw:match("^%u%l") or (n > 1 and placeEnding[word])))
+        local nextWord = following:lower():match("^%s+(%w+)")
+        if proper and not connector and word ~= "inn" and (nextWord == "to" or nextWord == "inn"
+                or (from and (not nextWord or COURTESY[nextWord]))
+                or (n >= 2 and (placeEnding[word] or not nextWord or COURTESY[nextWord]))) then
+            inferred = phrase
+        end
+        rest = following
+    end
+    return known or inferred
+end
+
+local function explicitOrigin(message)
+    -- Capitals distinguish an unfamiliar proper place from ordinary speech.
+    local plain = message:gsub("@", " @ ")
+    local fallback
+    for marker, pos in plain:gmatch("([%a'@]+)()") do
+        marker = marker:lower()
+        if explicitMarker[marker] then
+            -- A mage's location can occur before the passenger's own "from" clause.
+            local from = marker == "from" or marker == "frm"
+            local origin = originAfter(plain:sub(pos), from)
+            if from and origin then return origin end
+            fallback = fallback or origin
+        end
+    end
+    return fallback
+end
+
+local function eachItem(text, fn)
+    for item in (text or ""):gmatch("[^,]+") do
+        local word = normalize(item)
+        if #word >= CUSTOM_MIN then
+            fn(word)
+        end
+    end
+end
+
+function Match.SetCustom(db)
+    -- take the last set out
+    for word in pairs(custom.service) do SERVICE[word] = nil end
+    for word in pairs(custom.intent) do STRONG_INTENT[word] = nil end
+    for phrase in pairs(custom.alias) do ALIASES[phrase] = nil end
+    for word in pairs(custom.known) do KNOWN[word] = nil end
+    custom = { service = {}, intent = {}, alias = {}, known = {}, phrases = {}, phraseWords = {} }
+    if not db then
+        return
+    end
+    local function add(kind, set, word)
+        if word:find(" ", 1, true) then
+            custom.phrases[#custom.phrases + 1] = { word = word, kind = kind }
+            for part in word:gmatch("%S+") do custom.phraseWords[part] = true end
+        elseif not set[word] then
+            set[word], custom[kind][word] = true, true
+            if not KNOWN[word] then
+                KNOWN[word], custom.known[word] = true, true
+            end
+        end
+    end
+    eachItem(db.extraService, function(word) add("service", SERVICE, word) end)
+    eachItem(db.extraIntent, function(word) add("intent", STRONG_INTENT, word) end)
+    for _, city in ipairs(ns.CITIES) do
+        eachItem(db.cityWords and db.cityWords[city.key], function(word)
+            local fine, count = true, 0
+            for part in word:gmatch("%S+") do
+                count = count + 1
+                if KNOWN[part] or COURTESY[part] or GENERIC[part] or NOT_A_CITY[part] or OFFER_CAN[part]
+                    or OFFER_SUBJECT[part] or OFFER_ME[part] or (knownOrigin(part) and not custom.alias[part]) then
+                    fine = false -- "me", "to tb": words that already mean something in a request
+                end
+            end
+            if fine and count <= 2 and not knownOrigin(word) then
+                ALIASES[word], custom.alias[word] = { key = city.key, custom = true }, true
+                for part in word:gmatch("%S+") do custom.phraseWords[part] = true end
+            end
+        end)
+    end
+end
+
+-- Your keywords in a line, in the order you listed them: { "ogri", "want to buy" }.
+function Match.CustomWordsIn(message)
+    local words = tokenize(message or "")
+    local spaced = " " .. table.concat(words, " ") .. " "
+    local found = {}
+    for _, kind in ipairs({ "service", "intent", "alias" }) do
+        for word in pairs(custom[kind]) do
+            if spaced:find(" " .. word .. " ", 1, true) then found[#found + 1] = word end
+        end
+    end
+    for _, entry in ipairs(custom.phrases) do
+        if spaced:find(" " .. entry.word .. " ", 1, true) then found[#found + 1] = entry.word end
+    end
+    table.sort(found)
+    return found
+end
+
+-- Whether a line holds one of these words or phrases (comma separated):
+-- whole words by default, so "tb" isn't in "wtb"; *word* or %word% anywhere,
+-- even inside a word. Returns the item that matched.
+function Match.ListIn(list, message)
+    -- colour codes and link wrappers dropped first; punctuation kept for *word*
+    local lowered = visibleText(message or ""):lower()
+    local spaced = " " .. normalize(table.concat((tokenize(message or "")), " ")) .. " "
+    for item in (list or ""):gmatch("[^,]+") do
+        item = item:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+        local inside = item:match("^%*(.+)%*$") or item:match("^%%(.+)%%$")
+        if inside then
+            if lowered:find(inside, 1, true) then return inside end
+        else
+            local word = normalize(item)
+            if word ~= "" and spaced:find(" " .. word .. " ", 1, true) then return item end
+        end
+    end
+end
+
+-- A misspelt portal word (1.2.1): five letters or more, the same first letter
+-- as portal or teleport, and one letter out or two letters swapped
+-- ("poratl", "potral", "telport"). Everyday words that are that close never count.
+local PORTAL_SPELLINGS = { "portal", "teleport", "portals" }
+local NOT_PORTAL = set { "postal", "portly", "porter", "potato", "pirate", "petal", "tells", "teller", "tempo" }
+local function swappedOnce(a, b)
+    if #a ~= #b then return false end
+    local i = 1
+    while i <= #a and a:byte(i) == b:byte(i) do i = i + 1 end
+    return i < #a and a:byte(i) == b:byte(i + 1) and a:byte(i + 1) == b:byte(i) and a:sub(i + 2) == b:sub(i + 2)
+end
+local function portalTypo(word)
+    if #word < 5 or SERVICE[word] or KNOWN[word] or ALIASES[word] or NOT_PORTAL[word] or custom.phraseWords[word]
+            or not word:match("^%a+$") then
+        return false
+    end
+    for _, name in ipairs(PORTAL_SPELLINGS) do
+        if name:byte() == word:byte() and (distance(word, name, 1) <= 1 or swappedOnce(word, name)) then
+            return true
+        end
+    end
+    return false
+end
+
+function Match.Parse(message, close)
+    local words, text = tokenize(message or "")
+    do -- portal typos read as "portal"; "porg" is "port org" (1.2.1)
+        local fixed = {}
+        for _, word in ipairs(words) do
+            if word == "porg" and not (ALIASES[word] or SERVICE[word] or STRONG_INTENT[word] or custom.phraseWords[word]) then
+                fixed[#fixed + 1], fixed[#fixed + 2] = "port", "org"
+            elseif portalTypo(word) then
+                fixed[#fixed + 1] = "portal"
+            else
+                fixed[#fixed + 1] = word
+            end
+        end
+        if #fixed ~= #words or table.concat(fixed, " ") ~= table.concat(words, " ") then
+            text = " " .. table.concat(fixed, " ") .. " " -- so "portl open" is the advert "portal open"
+        end
+        words = fixed
+    end
+    -- Your multi-word keywords: the line's own words decide seller, offer, buy
+    -- and portal words (so "portal service" stays an advert); only where the
+    -- places are read does a portal phrase stand in as "port", so the city
+    -- after it reads as usual. Buy phrases change nothing there.
+    local placeWords, phraseService, phraseIntent = words, false, false
+    if #custom.phrases > 0 then
+        local spaced, changed = " " .. table.concat(words, " ") .. " ", false
+        for _, entry in ipairs(custom.phrases) do
+            if spaced:find(" " .. entry.word .. " ", 1, true) then
+                if entry.kind == "service" then
+                    phraseService = true
+                    local found = spaced:find(" " .. entry.word .. " ", 1, true)
+                    while found do
+                        spaced = spaced:sub(1, found) .. "port" .. spaced:sub(found + #entry.word + 1)
+                        changed = true
+                        found = spaced:find(" " .. entry.word .. " ", 1, true)
+                    end
+                else
+                    phraseIntent = true
+                end
+            end
+        end
+        if changed then
+            placeWords = {}
+            for word in spaced:gmatch("%S+") do placeWords[#placeWords + 1] = word end
+        end
+    end
+    local plain = visibleText(message or "")
+    local result = { words = #words, pickupOnly = plain:lower():find(pickupHeader) and true or nil }
+    local hasOriginMarker
+    for _, word in ipairs(words) do
+        if explicitMarker[word] then hasOriginMarker = true end
+        if SERVICE[word] then
+            result.service = true
+        end
+        if STRONG_INTENT[word] then
+            result.intent = true
+            result.strongIntent = true
+        elseif SOFT_INTENT[word] then
+            result.intent = true
+        end
+        if SELLER[word] then
+            result.seller = true
+        end
+        if CONTACT[word] then
+            result.contact = true
+        end
+        if INVITE[word] then
+            result.invite = true
+        end
+    end
+
+    if hasOriginMarker then result.origin = explicitOrigin(plain) end
+    for _, phrase in ipairs(SELLER_PHRASES) do
+        if text:find(phrase, 1, true) then
+            result.advert = true
+        end
+    end
+    local spaced = " " .. table.concat(words, " ") .. " " -- whole words: "for tips" isn't "for tipping"
+    local asked = result.strongIntent or (OFFER_OPENER[words[1]] and words[#words] == "?")
+    for index, word in ipairs(words) do
+        local before, after = words[index - 1], words[index + 1]
+        asked = asked or OFFER_PLEASE[word] or ((word == "can" or word == "could") and OFFER_CAN[after])
+            or (word == "me" and (SERVICE[before] or OFFER_ME[before]))
+    end
+    for _, phrase in ipairs(OFFER_PHRASES) do
+        if not asked and spaced:find(" " .. phrase .. " ", 1, true) then
+            result.advert = true
+        end
+    end
+    result.seller = result.seller or result.advert
+    -- "portal to UC, pst" with no buy word is an advert, not a request
+    if result.contact and result.service and not result.strongIntent then
+        result.seller = true
+    end
+    for index, word in ipairs(words) do
+        -- not "anyone want to port me to uc?" or "i do need a port"
+        if OFFER_VERB[word] and OFFER_SUBJECT[words[index - 1]] and words[index - 2] ~= "i"
+            and words[index + 2] ~= "me" and words[index + 3] ~= "me" then
+            result.offer = true
+        end
+    end
+
+    if phraseService then
+        result.service = true
+    end
+    if phraseIntent then
+        result.intent, result.strongIntent = true, true
+    end
+    words = placeWords -- places are read with your portal phrases as "port"
+
+    -- Find every place mentioned, longest phrase first.
+    local mentions = {}
+    local i = 1
+    while i <= #words do
+        local entry, last
+        if words[i + 1] then
+            entry = ALIASES[words[i] .. " " .. words[i + 1]]
+            local joined = ALIASES[words[i] .. words[i + 1]]
+            if not entry and joined and joined.place then
+                -- "winter spring", "un goro"; only next to a marker, so
+                -- "does anyone ever look" isn't Everlook
+                entry = { key = joined.key, place = true, weak = true }
+            end
+            last = i + 1
+        end
+        if not entry then
+            entry = ALIASES[words[i]]
+            last = i
+        end
+        if entry then
+            local beforeAt = previousIndex(words, i)
+            local before = words[beforeAt]
+            local after = words[last + 1]
+            local role, soft, portAt -- portAt: the portal word in "uc port" / "port to org"
+            if DEST_MARK[before] then
+                role = "dest"
+                if SERVICE[words[beforeAt - 1]] then
+                    portAt = beforeAt - 1 -- "port to org", "portal 2 org"
+                end
+            elseif ORIGIN_MARK[before] then
+                role = "origin"
+            elseif after == ">" or after == "to" or after == "2" then
+                role = "origin" -- "tb to uc", "tb > uc"
+            elseif SERVICE[after] or SERVICE[before] then
+                role, soft = "dest", true -- "org port", "port org"
+                portAt = SERVICE[after] and last + 1 or nil
+            end
+            -- weak aliases need a marker unless the message is just the city
+            if not entry.weak or role or #words <= 2 then
+                mentions[#mentions + 1] = { key = entry.key, place = entry.place, role = role, soft = soft,
+                                            portAt = portAt, joined = JOINER[skipBack(words, i)] }
+            end
+            i = last + 1
+        else
+            -- "port to auckland": a word in the destination's seat that is no
+            -- city, place or asking word. A near miss is a misspelt city, or
+            -- a misspelt everyday word ("anywere"), which isn't judged either.
+            local word, after = words[i], words[i + 1]
+            local at = words[i - 1] == "the" and i - 2 or i - 1
+            local portTo = TO[words[at]] and SERVICE[words[at - 1]] -- "port to <word>"
+            local afterPort = not portTo and (SERVICE[words[i - 1]] or words[i - 1] == ">") -- "portal orgimar" (1.2.1)
+            if (portTo or afterPort) and #word >= 4 and word:match("^%a+$")
+                    and not KNOWN[word] and not GENERIC[word] then
+                if afterPort then
+                    -- only a close misspelling of a city here, never a longer word that starts like one
+                    -- ("port organized ..."), and never judged an unknown place ("wtb port asap")
+                    local name = near(word, SPELLINGS, true)
+                    if name and CITY_OF[name] then
+                        mentions[#mentions + 1] = { key = CITY_OF[name], role = "dest", soft = true,
+                                                    portAt = SERVICE[words[i - 1]] and i - 1 or nil }
+                    end
+                else
+                    local city = nearCity(word)
+                    if city then
+                        mentions[#mentions + 1] = { key = city, role = "dest", portAt = at - 1 }
+                    elseif not result.unknownDest and not near(word, GENERIC_WORDS)
+                            and (not after or TO[after] or JOINER[after] or STRONG_INTENT[after]
+                            or SOFT_INTENT[after] or after:match("^%d")) then
+                        result.unknownDest = word
+                    end
+                end
+            end
+            i = i + 1
+        end
+    end
+
+    local destAt, softDest, displaced
+    for index, mention in ipairs(mentions) do
+        if mention.role == "origin" and not result.origin then
+            result.origin = mention.key
+        elseif mention.place then
+            if mention.role == "dest" and not result.placeDest then
+                result.placeDest = mention.key -- "to winterspring", "bb port"
+            end
+        elseif mention.role == "dest" and (not result.dest or (softDest and not mention.soft
+                and mention.portAt == softDest.portAt and mention.key ~= result.dest)) then
+            -- "uc port to org": one portal word between two cities, so "to org"
+            -- is the destination and the loose "uc port" is where they are
+            displaced = result.dest
+            result.dest = mention.key
+            result.destExplicit = true
+            destAt = index
+            softDest = mention.soft and mention.portAt and mention
+        end
+    end
+    if displaced and not result.origin then
+        result.origin = displaced
+    end
+    -- "to tb uc", "tb, uc", "tb port (uc)": another place named after the
+    -- destination, with no marker of its own, is where they are
+    if destAt and not result.origin then
+        for index = destAt + 1, #mentions do
+            local mention = mentions[index]
+            if mention.key ~= result.dest and (not mention.role or mention.soft) and not mention.joined then
+                result.origin = mention.key
+                break
+            end
+        end
+    end
+    if not result.dest then
+        for _, mention in ipairs(mentions) do
+            if not mention.role and not mention.place then
+                result.dest = mention.key
+                break
+            end
+        end
+    end
+    local bare = bareCity(words)
+    result.bare = bare ~= nil and not result.origin -- "uc to" says where they are
+    if close and result.bare and not result.dest then
+        result.dest = bare -- only a weak alias is left without one here
+    end
+
+    return result
+end
+
+---------------------------------------------------------------------------
+-- Food and water orders: "wtb 2 stacks water", "20 food pls"
+---------------------------------------------------------------------------
+local ITEM = { water = "water", waters = "water", drink = "water", drinks = "water", food = "food", foods = "food",
+               bread = "food", breads = "food", muffin = "food", muffins = "food", rye = "food",
+               pumpernickel = "food", sourdough = "food" }
+local ITEM_PAIR = { ["sweet roll"] = true, ["sweet rolls"] = true, ["cinnamon roll"] = true, ["cinnamon rolls"] = true }
+-- the item word, but not something a mage sells: "water breathing", "buff food", "need to drink"
+local NOT_NEXT = { water = set { "breathing", "breath", "walking", "walk", "elemental", "elementals", "ele", "eles",
+                                 "shield", "totem", "spirit", "spirits", "pouch", "pouches", "quest", "sample", "samples" },
+                   food = set { "buff", "buffs", "poisoning", "quest" } }
+local NOT_BEFORE = { water = set { "holy" }, food = set { "buff", "pet", "stat", "raid" } }
+local VERB_BEFORE = set { "to", "i", "me", "can", "cant", "gotta", "must", "will", "ill", "lets", "u", "you", "we",
+                          "gonna", "wanna" } -- "drink" as a verb
+local NEGATE = set { "no", "not", "dont", "nah", "nope", "without", "didnt", "doesnt", "havent", "nvm", "neither" }
+local NEGATE_JOIN = set { "and", "or", "nor", "n" } -- "dont need food or water": no to both
+local NEGATE_SKIP = set { "any", "more", "need", "needs", "want", "the", "a", "some", "i" }
+local THANK = set { "thanks", "thank", "thx", "ty", "tyvm", "tysm", "tx", "thnx", "ty4" }
+local THANK_SKIP = set { "u", "you", "ya", "so", "much", "very", "again" }
+local BUY = set { "wtb", "lf", "need", "needs", "needing", "buying", "buy", "want", "wanting", "wants", "seeking",
+                  "paying", "looking" }
+local BUY_STRONG = set { "wtb", "lf", "buying", "buy", "looking", "paying", "seeking" }
+local ASK = set { "any", "anyone", "any1", "anybody", "someone", "somebody", "who", "can", "could", "u", "you", "got",
+                  "have", "has" } -- with a "?": "any water?", "can someone make food?"
+local PLEASE = set { "pls", "plz", "please", "can", "could", "any", "anyone", "any1", "anybody", "someone",
+                     "somebody", "more", "another" }
+local ORDER_SELLER = set { "wts", "lfw", "offering" } -- always selling
+local SELL_WORD = set { "selling", "sell", "sells" } -- selling, unless someone is asked: "anyone selling water?"
+local SELL_ASKER = set { "anyone", "any1", "anybody", "someone", "somebody", "who", "u", "you", "ya", "any" }
+local ORDER_CONTACT = set { "pst", "whisper", "whisp", "msg", "pm" }
+local GROUP_TALK = set { "lfm", "lfg", "tank", "healer", "healers", "heals", "dps" }
+local STACK_WORD = set { "stack", "stacks", "stk", "stks", "x" }
+local NUMBER_WORD = { a = 1, an = 1, one = 1, two = 2, three = 3, four = 4, five = 5, six = 6 }
+local PRICE_UNIT = set { "s", "g", "c", "sil", "silver", "gold", "copper", "gp" }
+local LEVEL_WORD = set { "lvl", "level", "lv", "lev" }
+local ITEM_LEVEL = set { 15, 25, 35, 45, 55, 65 } -- conjured food and water's item levels: "water 55"
+local ORDER_MAX = 6 -- stacks in one trade window
+local ITEM_HINT = { "water", "drink", "food", "bread", "muffin", "rye", "pumpernickel", "sourdough", "roll" }
+
+-- A number at words[j] as stacks: "2 stacks", "2x", "x2" and "a stack" are
+-- stacks (20 or more there is a count); a bare number is a count of items.
+local function stacksAt(words, j)
+    local word, after = words[j], words[j + 1]
+    local n = tonumber(word)
+    if not n then
+        return STACK_WORD[after] and after ~= "x" and NUMBER_WORD[word] or nil
+    end
+    if STACK_WORD[after] or words[j - 1] == "x" then
+        return n >= 20 and math.ceil(n / 20) or math.max(1, n)
+    end
+    return math.max(1, math.ceil(n / 20))
+end
+
+-- An order for conjured food or water in a chat line, or nil:
+--   { kind = "water" | "food" | "both", stacks = total, water = n, food = n, level = n }
+-- water and food are stacks of 20 (only the kinds asked for); level is the
+-- level they gave ("lvl 45 water"). loose: a whisper, /say, a customer, or a
+-- line that asks for a portal too, where the item word is enough; public chat
+-- also needs a buy word, and an advert or a mage's "anyone need water?" isn't one.
+function Match.ParseOrder(message, loose)
+    -- an item link's numbers ("|Hitem:8079::60|h") would read as quantities: drop the link part first
+    local plain = visibleText(message or "")
+    local lowered = plain:lower()
+    local hinted = false
+    for _, hint in ipairs(ITEM_HINT) do
+        if lowered:find(hint, 1, true) then
+            hinted = true
+            break
+        end
+    end
+    if not hinted then
+        return nil
+    end
+    -- adverts, in any chat: "portals to any city for tips in water 55", "portal service"
+    if Match.Parse(plain).advert then
+        return nil
+    end
+    local split = lowered:gsub("(%d)(%a)", "%1 %2"):gsub("(%a)(%d)", "%1 %2") -- "2x", "x2", "20s", "lvl45"
+    local words, text = tokenize(split)
+    local has = {}
+    for _, word in ipairs(words) do
+        has[word] = true
+    end
+    local function any(group)
+        for word in pairs(group) do
+            if has[word] then
+                return true
+            end
+        end
+        return false
+    end
+    local question = has["?"] and any(ASK)
+
+    -- sellers, everywhere: "wts water", "selling water, anyone?"; but someone
+    -- asking "anyone selling water?" or "who sells food" is a buyer
+    if any(ORDER_SELLER) then
+        return nil
+    end
+    for index, word in ipairs(words) do
+        if SELL_WORD[word] and not (SELL_ASKER[words[index - 1]] or SELL_ASKER[words[index - 2]]) then
+            return nil
+        end
+    end
+    -- a mage offering, in any chat: "anyone need water?", "need food?", "who needs water"
+    for index, word in ipairs(words) do
+        if OFFER_VERB[word] and (OFFER_SUBJECT[words[index - 1]] or (index == 1 and has["?"])) then
+            return nil
+        end
+    end
+    if not loose then
+        if not (any(BUY) or question) or any(GROUP_TALK) or lowered:find("%f[%a]lf%d") then
+            return nil
+        end
+        -- "portals, food and water, pst": an advert, unless they say they're buying
+        if (any(ORDER_CONTACT) or text:find(" w me ", 1, true)) and not any(BUY_STRONG) then
+            return nil
+        end
+    end
+    -- "thanks, the water was great": thanks with nothing asked
+    if any(THANK) and not (any(BUY) or any(PLEASE) or has["?"] or lowered:find("%d")) then
+        return nil
+    end
+
+    -- every mention of food or water that is one
+    local mentions = {}
+    local i, negatedAt = 1, nil -- negatedAt: the last word of the last item said no to
+    while i <= #words do
+        local word, kind, last = words[i], nil, i
+        if words[i + 1] and ITEM_PAIR[word .. " " .. words[i + 1]] then
+            kind, last = "food", i + 1
+        else
+            kind = ITEM[word]
+        end
+        if kind then
+            local keep = not (NOT_NEXT[kind][words[last + 1]] or NOT_BEFORE[kind][words[i - 1]])
+            if keep and (word == "drink" or word == "drinks") and VERB_BEFORE[words[i - 1]] then
+                keep = false
+            end
+            -- said no to: "no water", "dont need any food", or joined to one that
+            -- was ("dont need food or water", "no food/water")
+            local j, k = i - 1, i - 1
+            while j >= 1 and NEGATE_SKIP[words[j]] do
+                j = j - 1
+            end
+            while k >= 1 and NEGATE_JOIN[words[k]] do
+                k = k - 1
+            end
+            if NEGATE[words[j]] or (negatedAt and k == negatedAt) then
+                keep, negatedAt = false, last
+            end
+            for k = i - 1, 1, -1 do -- "thanks for the water": thanked for, not asked for
+                local before = words[k]
+                if not keep or BUY[before] or PLEASE[before] or before == "?" then
+                    break
+                elseif before == "for" or before == "4" then
+                    local t = k - 1
+                    while t >= 1 and THANK_SKIP[words[t]] do
+                        t = t - 1
+                    end
+                    keep = not THANK[words[t]]
+                    break
+                end
+            end
+            if keep then
+                mentions[#mentions + 1] = { kind = kind, first = i, last = last }
+            end
+        end
+        i = last + 1
+    end
+    if #mentions == 0 then
+        return nil
+    end
+
+    -- numbers that are a price ("30s", "1g") or a level ("lvl 45") aren't quantities
+    local taken, level = {}, nil
+    for j, word in ipairs(words) do
+        local n = tonumber(word)
+        if n and LEVEL_WORD[words[j - 1]] then
+            taken[j] = true
+            if not level and n >= 1 and n <= 80 then
+                level = n
+            end
+        elseif n and PRICE_UNIT[words[j + 1]] then
+            taken[j] = true
+        end
+    end
+    -- nor is an item level right after the item: "water 55" is Conjured Crystal
+    -- Water, not 55 of them ("water 55 stacks", "water x 55" and "55 water" are counts)
+    for _, mention in ipairs(mentions) do
+        local j = mention.last + 1
+        if ITEM_LEVEL[tonumber(words[j])] and not taken[j] and not STACK_WORD[words[j + 1]] then
+            taken[j], level = true, level or tonumber(words[j])
+        end
+    end
+
+    -- how many: "water x2" or "water 2 stacks" right after it, else a number
+    -- before it ("2 stacks of water", "20 water"), else a number after it
+    -- ("water 20"), else the item it is joined to ("2 stacks of food and water")
+    for _, mention in ipairs(mentions) do
+        local a, b = mention.last + 1, mention.last + 2
+        if not taken[a] and not taken[b] and tonumber(words[b]) and words[a] == "x" then
+            mention.n, taken[b] = stacksAt(words, b), true
+        elseif not taken[a] and tonumber(words[a]) and STACK_WORD[words[b]] then
+            mention.n, taken[a] = stacksAt(words, a), true
+        end
+    end
+    -- "water 40 food 20": the first item has a number right after it and none
+    -- before, so each number right after an item is that item's
+    local first = mentions[1]
+    if tonumber(words[first.last + 1]) and not taken[first.last + 1] and not tonumber(words[first.first - 1]) then
+        for _, mention in ipairs(mentions) do
+            local j = mention.last + 1
+            if not mention.n and tonumber(words[j]) and not taken[j] then
+                mention.n, taken[j] = stacksAt(words, j), true
+            end
+        end
+    end
+    for index, mention in ipairs(mentions) do
+        local stop = mentions[index - 1] and mentions[index - 1].last or 0
+        for j = mention.first - 1, math.max(stop + 1, mention.first - 6), -1 do
+            local n = not mention.n and not taken[j] and stacksAt(words, j)
+            if n then
+                mention.n, taken[j] = n, true
+                break
+            end
+        end
+    end
+    for index, mention in ipairs(mentions) do
+        local stop = mentions[index + 1] and mentions[index + 1].first or #words + 1
+        for j = mention.last + 1, math.min(stop - 1, mention.last + 3) do
+            local n = not mention.n and not taken[j] and stacksAt(words, j)
+            if n then
+                mention.n, taken[j] = n, true
+            end
+        end
+    end
+    local JOIN = { ["and"] = true, n = true, ["or"] = true, also = true }
+    for index, mention in ipairs(mentions) do
+        for _, other in ipairs({ mentions[index - 1] or false, mentions[index + 1] or false }) do
+            if not mention.n and other and other.n and other.kind ~= mention.kind then
+                local from, to = math.min(other.last, mention.last), math.max(other.first, mention.first)
+                local joined = true
+                for j = from + 1, to - 1 do
+                    joined = joined and JOIN[words[j]] or false
+                end
+                mention.n = joined and other.n or nil
+            end
+        end
+    end
+
+    local order = { level = level }
+    for _, mention in ipairs(mentions) do
+        order[mention.kind] = math.max(order[mention.kind] or 0, mention.n or 1)
+    end
+    return Match.FinishOrder(order)
+end
+
+-- Caps an order's water and food at the six trade slots between them (both
+-- asked for: three each at most, the larger cut first) and fills in kind and stacks.
+function Match.FinishOrder(order)
+    local water, food = math.min(order.water or 0, ORDER_MAX), math.min(order.food or 0, ORDER_MAX)
+    while water + food > ORDER_MAX do
+        if water >= food then
+            water = water - 1
+        else
+            food = food - 1
+        end
+    end
+    order.water, order.food = water > 0 and water or nil, food > 0 and food or nil
+    order.kind = order.water and order.food and "both" or order.water and "water" or "food"
+    order.stacks = water + food
+    return order
+end
+
+local function splitList(text)
+    local out = {}
+    for item in (text or ""):gmatch("[^,]+") do
+        item = item:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+        if item ~= "" then
+            out[#out + 1] = item
+        end
+    end
+    return out
+end
+Match.SplitList = splitList
+
+-- channels shared between cities, so the sender may be anywhere
+local PUBLIC_LINKED = { TRADE = true, LFG = true, OTHER = true, WOOTY = true }
+
+-- Mages learn their first city portals (Stormwind, Ironforge, Orgrimmar,
+-- Undercity) at 40, Darnassus and Thunder Bluff at 50, the teleports at 20
+-- and 30, and Conjure Water rank 1 at level 4. "water 55" is Conjured Crystal
+-- Water (rank 7, mage level 60; the item needs level 55).
+-- Source: warcraft.wiki.gg Classic infoboxes, checked 2026-12-02.
+Match.PORTAL_LEVEL = 40
+
+-- What another mage's line in public chat is. class: their class token
+-- ("MAGE"); level: their level when the game shows it, else nil.
+--   "seller" : 40 or over, so they make portals, food and water themselves:
+--              their portal and food or water lines are selling, never a
+--              request or an order. Level unknown: a sell word, an advert or
+--              an offer ("anyone need a port?").
+--   "buyer"  : under 40, so they can't make a portal: the usual rules, and the
+--              "skip mages" tick doesn't apply to them.
+--   "asking" : level unknown with a buy word ("wtb port to uc", "need water"):
+--              not an advert, so it's judged as a request and an order is
+--              taken (public chat needs the buy word), but the "skip mages"
+--              tick still decides the invite.
+--   nil      : not a mage; a whisper (it's to you: the usual rules); or level
+--              unknown and nothing either way, where the tick decides the
+--              portal and an order needs a buy word, as for "asking".
+function Match.MageVerdict(parsed, src, class, level)
+    if class ~= "MAGE" or src == "WHISPER" then
+        return nil
+    elseif level then
+        return level >= Match.PORTAL_LEVEL and "seller" or "buyer"
+    elseif parsed.advert or parsed.offer or (parsed.seller and not parsed.strongIntent) then
+        return "seller" -- "wtb water, anyone selling?" has a buy word: asking
+    elseif parsed.strongIntent then
+        return "asking"
+    end
+    return nil
+end
+
+-- Decides what to do with a parsed message.
+--   src : WHISPER, SAY, YELL, GENERAL, TRADE, LFG, DEFENSE, OTHER, WOOTY (the WootyPortals channel),
+--         PARTY (party or raid chat: someone already in your group)
+--   env : { db = settings, myCity = city key or nil, myTown and myZone = optional local names, destEnabled = function(key),
+--           sender = short name (no realm), message = raw text,
+--           class = class token or nil, level = their level or nil (Match.MageVerdict) }
+-- Returns: invite (bool), code, human readable reason, isRequest (worth logging)
+function Match.Decide(parsed, src, env)
+    if parsed.pickupOnly then
+        return false, "pickup", "requests a Liminal Passage pickup", false
+    end
+    local db = env.db
+    local private = (src == "WHISPER" or src == "SAY")
+
+    -- Is this a portal request at all?
+    local isRequest
+    if src == "PARTY" then
+        -- the group talks about portals all the time ("the portal is up"): strict, or a line
+        -- that is just a city ("uc pls"), whatever strictPublic says
+        isRequest = (parsed.service and (parsed.intent or parsed.dest ~= nil))
+            or (db.destinationOnly and parsed.bare and parsed.dest ~= nil)
+    elseif private and db.destinationOnly then
+        isRequest = parsed.service or parsed.dest ~= nil or (src == "WHISPER" and parsed.invite)
+    elseif db.strictPublic then
+        isRequest = parsed.service and (parsed.intent or parsed.dest ~= nil)
+    else
+        isRequest = parsed.service
+    end
+
+    -- your "always invite" phrases make it a request; everything below still applies (1.2.0)
+    local always = not (isRequest or src == "PARTY") and Match.ListIn(db.alwaysPhrases, env.message)
+    if always then
+        isRequest = true
+    end
+
+    -- sellers before the strict test, so an advert says so rather than "not a portal request"
+    local mage = Match.MageVerdict(parsed, src, env.class, env.level)
+    if src ~= "WHISPER" and db.skipSellers and (parsed.service or isRequest) and (parsed.seller or mage == "seller") then
+        if mage == "seller" and env.level then
+            return false, "seller", "a level " .. env.level .. " mage sells portals, they don't buy them", false
+        end
+        return false, "seller", "looks like another mage advertising", false
+    end
+    if not isRequest then
+        return false, "nomatch", "not a portal request", false
+    end
+
+    if db.blocked and db.blocked[(env.sender or ""):lower()] then -- keyed by lowercase name (ns.BlockKey)
+        return false, "blocked", "player is on your block list", false
+    end
+    local banned = Match.ListIn(db.blockedWords, env.message) -- whole words; *word* anywhere (1.2.0)
+    if banned then
+        return false, "blocked", "contains blocked word \"" .. banned .. "\"", false
+    end
+
+    if parsed.origin and db.skipOtherOrigin and parsed.origin ~= env.myCity
+        and not samePlace(parsed.origin, env.myTown) and not samePlace(parsed.origin, env.myZone)
+        and not samePlace(parsed.origin, env.mySubzone) then
+        return false, "origin", "they are in " .. parsed.origin .. ", not here", true
+    end
+    if parsed.dest and parsed.dest == env.myCity and db.skipMyCityDestination then
+        return false, "mycity", "wants a portal to " .. parsed.dest .. ", where you already are", true
+    end
+    if parsed.dest and not env.destEnabled(parsed.dest) then
+        return false, "dest_off", "you are not selling " .. parsed.dest, true
+    end
+    if not parsed.dest and parsed.placeDest then
+        local place = parsed.placeDest:gsub("(%a)([%w]*)", function(a, b) return a:upper() .. b end)
+        return false, "place", "wants " .. place .. ", which you don't portal to", true
+    end
+    if not parsed.dest and parsed.unknownDest then
+        local word = parsed.unknownDest:gsub("^%a", string.upper)
+        return false, "unknown_dest", "wants a port to " .. word .. ", which isn't a portal city", true
+    end
+    if not parsed.dest and db.requireDestination then
+        return false, "nodest", "no destination given", true
+    end
+    if not parsed.origin and PUBLIC_LINKED[src] and db.skipUnknownOrigin then
+        return false, "unknown_origin", "did not say where they are", true
+    end
+
+    return true, "invite", "invite", true
+end

@@ -1,0 +1,822 @@
+-- Core.lua: namespace, saved settings, city data and small client helpers.
+local ADDON, ns = ...
+_G.WootyPortals = ns
+
+ns.VERSION = "2.1.2"
+
+-- Prepend each release. Plain strings apply to both roles. Role-specific
+-- entries can include a button that opens a setting without changing it.
+ns.NEWS_HISTORY = {
+    {
+        version = "2.1.2",
+        "No more \"No player named ... is currently playing\" lines in your chat from Wooty. It no longer whispers leaderboard data to players it already reaches through WootyNet, and the game's note about a player who just logged off is hidden when Wooty sent the whisper.",
+        "The leaderboard shows gold the way the game does, like 57g 40s, instead of 57.4.",
+        "Each leaderboard page fills the window down to the Previous and Next buttons.",
+    },
+    {
+        version = "2.1.1",
+        { mage = {
+            text = "Wooty now finds other Wooty players by itself, so the leaderboard and On call work without the WootyPortals channel. It uses a hidden channel, WootyNet, that never shows in your chat. To stop it, untick Share data with other Wooty players in the background in Settings › General.",
+            button = "General settings", open = function() ns.Options.Toggle("general") end,
+          },
+          customer = "Wooty now finds on-call mages and leaderboard totals by itself, without the WootyPortals channel. It uses a hidden channel, WootyNet, that never shows in your chat. To stop it, type /wooty net off." },
+        { mage = {
+            text = "Leaderboard sharing is now on for every mage, including yours if it was off. Others see your character name, level, Wooty version, gold tipped and paid rides this week and all time, and your customer count. Never customer names or chat. To turn it off, untick Share my numbers in Settings › Stats. It stays off.",
+            button = "Sharing settings", open = function() ns.Options.Toggle("stats") end,
+        } },
+        "The leaderboard now finds mages who share their numbers in your guild, party or raid as well as in the WootyPortals channel.",
+        "The leaderboard keeps its page count and sharing note at the bottom while you scroll the rows.",
+        { mage = "Type /wooty to open Settings. Click the Discord or YouTube icon at the top and press Ctrl+C (Cmd+C on Mac) to copy the link.",
+          customer = "Type /wooty tour to open the tour. Click the Discord or YouTube icon at the top and press Ctrl+C (Cmd+C on Mac) to copy the link." },
+    },
+    {
+        version = "2.1.0",
+        {
+            mage = {
+                text = "On the mage bar, click Open shop for chat buyers or On call to list your town and destinations. Only one can be active. Click Offer pickup to answer a public request. When a customer calls, click Accept to invite them.",
+                button = "Pickup settings", open = function() ns.Options.Toggle("general") end,
+            },
+            customer = {
+                text = "Type /wooty to open Find a mage and choose a destination. Choose Meet in town or Pick me up, then click Call beside an on-call mage. If there are no offers, click Write a request, choose a channel and click Open in chat. Edit your message and press Enter to send.",
+                button = "Open finder", open = function() ns.Customer.Open() end,
+            },
+        },
+        { mage = "In Settings › General, tick Take remote rides with Liminal Passage. Carry a Scroll of Liminal Passage and a portal rune. Once you and the caller are grouped and resting at supported inns or capitals, click Liminal Passage, then their portal.",
+          customer = "For pickup, stay resting at a supported inn or capital until the mage arrives. Accept the party invite if the game asks. Click Leaderboard for mage totals." },
+        { mage = {
+            text = "In Settings › Stats, tick Share my numbers on the mage leaderboard to share your name, level, Wooty version, weekly and all-time gold tipped and paid rides, and all-time customer count. Customer names and chat stay private.",
+            button = "Sharing settings", open = function() ns.Options.Toggle("stats") end,
+        } },
+        "Find a mage now lists on-call mages on Forever and leaves the Who window closed. Whispers and invites keep both parts of a name when the realm is missing.",
+    },
+    {
+        version = "2.0.0",
+        {
+            customer = {
+                text = "Type /wooty, pick a destination and click Refresh offers. Choose Meet in town or Pick me up, then Call.",
+                button = "Open finder", open = function() ns.Customer.Open() end,
+            },
+            mage = {
+                text = "Use Open shop for chat buyers or On call for finder bookings. For pickups, tick Take remote rides with Liminal Passage in Settings › General.",
+                button = "Call settings", open = function() ns.Options.Toggle("general") end,
+            },
+        },
+        "Remote pickups need a Scroll of Liminal Passage on the mage. Both players must be in the same party and resting at a supported inn or capital.",
+        { mage = "Open /wooty board for mage totals. Choose whether to share yours in Settings › Stats.",
+          customer = "Open /wooty board to see weekly and all-time tips." },
+        { mage = "In Settings › Messages, edit the one-time Wooty invitation for new tippers." },
+    },
+    {
+        version = "1.2.2",
+        "This window is new: after each update it lists what changed, once. Type /wooty new to see it again.",
+        { mage = {
+            text = "Ignored words now stop food and water invites too. Set your portal words, buy words, city names and ignored words in Settings > Targeting. Try a chat line with /wooty test <message>.",
+            button = "Targeting settings", open = function() ns.Options.Toggle("targeting") end,
+        } },
+    },
+    {
+        version = "1.2.1",
+        { mage = "A single dash between cities now gives the right route: uc-org means Undercity to Orgrimmar." },
+        { mage = "Wooty understands porty, poratl, portail and potral as portal words, orig, ogri, orgimar and porg for Orgrimmar, and purchasing and ltb as buy words. Close misspellings of portal, teleport and a city after a portal word are understood automatically." },
+        { customer = "Mages using Wooty can understand more portal requests in chat, including uc-org for a route from Undercity to Orgrimmar and common misspellings of portal and teleport." },
+    },
+}
+ns.WHATS_NEW = ns.NEWS_HISTORY[1]
+
+-- Missing or unrecognizable last-seen versions get the latest four releases.
+-- Use numeric components so that e.g. 2.0.10 sorts after 2.0.9.
+local function versionParts(version)
+    if type(version) == "string" then
+        local a, b, c = version:match("^(%d+)%.(%d+)%.(%d+)$")
+        if a then return tonumber(a), tonumber(b), tonumber(c) end
+    end
+end
+
+local function newer(a, b)
+    local x, y, z = versionParts(a)
+    local i, j, k = versionParts(b)
+    if not x then return false end
+    if not i then return true end
+    if x ~= i then return x > i end
+    if y ~= j then return y > j end
+    return z > k
+end
+
+local function newsRole()
+    return ns.customerMode and "customer" or "mage"
+end
+
+function ns.NewsSince()
+    local roleSeen = ns.db.newsSeen[newsRole()]
+    local characterSeen = ns.char.newsSince
+    return newer(characterSeen, roleSeen) and characterSeen or roleSeen
+end
+
+function ns.UnseenReleases()
+    local visible, count = {}, 0
+    if ns.WHATS_NEW.version ~= ns.VERSION then return count, visible end
+    local since = ns.NewsSince()
+    local acknowledged = ns.db.newsRead and ns.db.newsRead[newsRole()]
+    local gap = 0
+    for _, release in ipairs(ns.NEWS_HISTORY) do
+        if not newer(release.version, since) then break end
+        gap = gap + 1
+    end
+    if not ns.NEWS_HISTORY[gap + 1] or ns.NEWS_HISTORY[gap + 1].version ~= since then
+        gap = math.min(gap, 4)
+    end
+    for i = 1, gap do
+        local version = ns.NEWS_HISTORY[i].version
+        if not (acknowledged and acknowledged[version]) then
+            visible[version], count = true, count + 1
+        end
+    end
+    return count, visible
+end
+
+function ns.MarkNewsSeen()
+    local count, shown = ns.UnseenReleases()
+    if count == 0 then return end
+    local role = newsRole()
+    if newer(ns.char.newsSince, ns.db.newsSeen[role]) then
+        -- This alt joined after older releases still owed to established
+        -- characters. Acknowledge only its newer releases for the whole role.
+        ns.db.newsRead = ns.db.newsRead or {}
+        local read = ns.db.newsRead[role] or {}
+        ns.db.newsRead[role] = read
+        for version in pairs(shown) do read[version] = true end
+    else
+        ns.db.newsSeen[role] = ns.VERSION
+        local read = ns.db.newsRead and ns.db.newsRead[role]
+        for version in pairs(read or {}) do
+            if not newer(version, ns.VERSION) then read[version] = nil end
+        end
+    end
+end
+
+ns.onCall = false -- a shift starts with a click and ends on logout or reload
+ns.open = false -- the shop always starts closed
+ns.tickets = {} -- active customers, keyed by their row name (qualified when needed)
+ns.queue = {} -- the waiting list while the party is full: ticket-shaped entries, in order
+ns.orders = {} -- food and water orders from people who aren't customers, by name: ticket-shaped, orderOnly = true
+
+---------------------------------------------------------------------------
+-- Cities
+---------------------------------------------------------------------------
+-- aliases: words that always mean this city.
+-- weak:    words that only count next to a marker ("to if", "port og"),
+--          because they are also ordinary words or other abbreviations.
+-- later:   a portal from a later expansion that WoW: Forever doesn't have. Never
+--          offered or shown, but still recognised in chat so those requests
+--          are skipped as "not selling" instead of being invited.
+-- maybe:   a portal only some characters or game versions have. Found by its
+--          name in the spellbook, and offered only once the character knows it.
+ns.CITIES = {
+    { key = "Orgrimmar", faction = "Horde", spellID = 11417, zones = { "Orgrimmar" },
+      aliases = { "orgrimmar", "org", "orgri", "orgim", "orgrimar", "ogrimmar", "orgr", "orig", "ogri", "orgimar" }, weak = { "og" } },
+    { key = "Thunder Bluff", faction = "Horde", spellID = 11420, zones = { "Thunder Bluff" },
+      aliases = { "thunder bluff", "thunderbluff", "tb" }, weak = { "thunder", "bluff" } },
+    { key = "Undercity", faction = "Horde", spellID = 11418, zones = { "Undercity" },
+      aliases = { "undercity", "under city", "uc" }, weak = {} },
+    { key = "Silvermoon", faction = "Horde", spellID = 32267, zones = { "Silvermoon City" }, later = true,
+      aliases = { "silvermoon", "silver moon", "smc", "silv" }, weak = {} },
+    { key = "Stonard", faction = "Horde", zones = {}, maybe = true,
+      aliases = { "stonard" }, weak = {} },
+    { key = "Stormwind", faction = "Alliance", spellID = 10059, zones = { "Stormwind City", "Stormwind" },
+      aliases = { "stormwind", "storm wind", "sw" }, weak = {} },
+    { key = "Ironforge", faction = "Alliance", spellID = 11416, zones = { "Ironforge" },
+      aliases = { "ironforge", "iron forge" }, weak = { "if" } },
+    { key = "Darnassus", faction = "Alliance", spellID = 11419, zones = { "Darnassus" },
+      aliases = { "darnassus", "darn", "darna", "darnas", "darnasus", "darnassuss" }, weak = {} },
+    { key = "Exodar", faction = "Alliance", spellID = 32266, zones = { "The Exodar" }, later = true,
+      aliases = { "exodar", "exo" }, weak = {} },
+    { key = "Theramore", faction = "Alliance", zones = {}, maybe = true,
+      aliases = { "theramore", "thera" }, weak = {} },
+    { key = "Dalaran", faction = "Both", zones = {}, maybe = true,
+      aliases = { "dalaran", "dala" }, weak = {} },
+    { key = "Shattrath", faction = "Both", spellID = 33691, hordeSpellID = 35717, zones = { "Shattrath City" }, later = true,
+      aliases = { "shattrath", "shatt", "shat", "shath" }, weak = {} },
+}
+
+-- Places people stand in when they ask for a portal but that no portal leads
+-- to. "from <place>" is skipped as another location, and a request whose only
+-- destination is one of these is skipped too (they want a warlock summon).
+-- Matched with spaces ignored, so "winter spring" and "bootybay" count.
+ns.PLACES = {
+    "ratchet", "booty bay", "gadgetzan", "gadget", "everlook", "crossroads", "xroads", "tarren mill",
+    "darkshire", "goldshire", "menethil", "southshore", "tanaris", "stv", "winterspring", "kargath",
+    "grom'gol", "gromgol", "light's hope", "lhc", "epl", "wpl", "silithus", "cenarion hold", "azshara",
+    "felwood", "hillsbrad", "barrens", "desolace", "feralas", "un'goro", "ungoro", "badlands",
+}
+-- Short forms that only count next to a marker ("to bb", "bb port", "from ws"),
+-- so "bb" as a goodbye or a name in a longer line is ignored.
+ns.PLACE_SHORT = { bb = "booty bay", ws = "winterspring" }
+
+ns.CityByKey = {}
+for _, city in ipairs(ns.CITIES) do
+    ns.CityByKey[city.key] = city
+end
+
+---------------------------------------------------------------------------
+-- Saved settings
+---------------------------------------------------------------------------
+local DEFAULTS = {
+    channels = { WHISPER = true, SAY = true, YELL = true, GENERAL = true, TRADE = true, LFG = true,
+                 DEFENSE = false, OTHER = false, WOOTY = true }, -- WOOTY: the WootyPortals community channel
+    destinations = {}, -- [cityKey] = false to stop selling a portal you know
+
+    skipOtherOrigin = true, -- "portal from Thunder Bluff" while I'm in Orgrimmar
+    skipMyCityDestination = true, -- wants a portal TO the city I'm standing in
+    skipUnknownOrigin = false, -- Trade/LFG/World requests that don't say where they are
+    requireDestination = false,
+    strictPublic = true, -- public chat needs "portal" plus a buy word or a destination
+    destinationOnly = true, -- whispers and /say: a city name alone is enough
+    skipSellers = true,
+    skipClasses = { MAGE = true }, -- classes never to auto-invite (other mages don't need a portal)
+    quietParty = true, -- don't repeat the same party line when several people join or tip together
+    replyInParty = true, -- talk to customers in party chat once they've joined; whispers otherwise
+    turnInvites = true, -- a buyer who invites me to their group: decline it and invite them instead
+    markSelf = false, -- a secure self marker from a portal click/key or the out-of-combat open click
+    markIcon = 1, -- 1 star, 2 circle, 3 diamond, 4 triangle, 5 moon, 6 square, 7 cross, 8 skull
+    blockedWords = "", -- whole words or phrases; *word* matches anywhere (1.2.0; older entries were starred once)
+    extraService = "", -- your extra portal words, comma separated (1.2.0)
+    extraIntent = "", -- your extra buy words
+    cityWords = {}, -- [city key] = your extra names for that city
+    alwaysPhrases = "", -- a line with one of these is a request (still skips sellers, the block list and the rest)
+    blockedPlayers = "", -- the old comma list; InitDB moves it into blocked
+    blocked = {}, -- [lowercase name, no realm] = { name = as typed, at = time(), reason = text }
+    recruited = {}, -- [Transport.Key(customer)] = true after the one-time thank-you went out
+    freeRides = {}, -- [lowercase name] = { name, n = portals taken without a tip, last = time() }: shown, never acted on
+
+    maxTickets = 4,
+    raidWhenFull = false, -- a full party you lead becomes a raid when people are waiting (messages then go to raid chat)
+    raidMax = 10, -- customers at once while raidWhenFull is on; maxTickets is ignored then
+    inviteCooldown = 120,
+    declineCooldown = 600, -- seconds before re-inviting someone who said no, never answered, or left from another city
+    -- seenVersion (no default): the version whose What's new was seen; none = updated from a version without What's new
+    tour = { done = 0 }, -- the settings tour: done = the tour version finished or skipped, step = where it was left, shown = logins it opened at
+    -- Party or Whisper for each message that goes to one customer (1.1.9): "party" uses
+    -- party chat while they're in your party (when replyInParty is on), "whisper" always whispers
+    via = { invite = "party", inviteOpen = "party", inviteClosing = "party", inviteNoDest = "party",
+            wrongCity = "party", stock = "party", promo = "party", tip = "party", recruit = "party",
+            noTip = "party", farewell = "party", unpaid = "whisper" },
+    busyPublic = true, -- the "leave your group" whisper also goes to buyers who asked in public chat (1.1.8)
+    busyInvites = 2, -- invites to a buyer already in a group, the first included (1 to 5; Shop.BusyInvites)
+    stripRealm = true,
+    sound = true,
+    alertSound = "wooty", -- which of ns.SOUNDS plays for invites and joins
+    afkProtection = true,
+    afkThreshold = 4,
+    locked = false,
+    scale = 1,
+    barShown = true,
+    minimapButton = true, -- the button on the minimap's edge (UI.MinimapButton)
+    minimapAngle = 215, -- where it sits on the edge, in degrees: 0 right, 90 top
+
+    runeCost = 1800, -- what one Rune of Portals costs you, in copper; taken off tips to show profit
+    runeWarn = 5, -- say so after a portal leaves fewer runes than this; 0 never warns
+    runesFree = false, -- portals use no rune (ticked by hand, or found after a cast): no cost, no warnings
+    portalPrice = 1800, -- suggested starting tip in copper (a Rune of Portals costs about 18s); 0 to not mention one
+    adChannels = { GENERAL = true, TRADE = true, LFG = false, DEFENSE = false, YELL = false, SAY = false },
+    adStock = true, -- add ticked food and water to the advert
+    orders = true, -- "wtb 2 stacks water" in chat: a button on their row opens a trade, a second click puts it in
+    inviteOrders = false, -- invite someone who orders food or water (no portal) as you would a portal buyer
+    adRepeat = false, -- post the advert again on the next key press once adRepeatEvery has passed
+    adRepeatEvery = 90, -- seconds; never under 60
+    -- adRepeatWarned (no default): the one-time chat warning about repeat adverts was printed
+    announceOnCast = true,
+    announceChannel = "YELL",
+
+    send = { invite = true, portalUp = true, inviteOpen = true, inviteClosing = true, lastCall = true, inviteNoDest = true, tip = true, noTip = true, farewell = false,
+             wrongCity = true, stock = true, promo = false, recruit = true, busy = true, queued = true, order = true, unpaid = false },
+    messages = {
+        invite = "Wooty woot! Your portal to %destination% is spinning up, come on over. I'm in %location%! Tips start at %price%, pay what you like.",
+        inviteOpen = "Wooty woot! Portal to %destination% is open, come on over. I'm in %location%!",
+        inviteClosing = "Wooty woot! Portal to %destination% is open but closes in about %seconds% seconds, hurry over. I'm in %location%!",
+        portalUp = "Portal to %destination% is open! Click it to go through. It closes in 60 seconds.",
+        lastCall = "Last call for %destination%! The portal closes in %seconds% seconds, hop in now.",
+        inviteNoDest = "Wooty woot! Where are you headed? Tell me your destination and I'll whip up a portal.",
+        tip = "Wooty woot! Thanks for the tip, %name%, you're a legend. Come ride again anytime!",
+        recruit = "Need a port again? Get Wooty Portals on CurseForge, it finds mages for you.",
+        noTip = "Enjoy your journey and thanks for choosing Wooty Portals. Safe travels!",
+        farewell = "Thanks for riding Wooty Portals, safe travels!",
+        unpaid = "Hope the trip went well, %name%! If you can spare a few silver for the portal, tips are always appreciated.",
+        wrongCity = "Heads up: I'm in %location%, so I can only open portals from here.",
+        busy = "You're in a group already. Leave it and I'll invite you again.",
+        queued = "My party's full right now. You're next in line, I'll invite you as soon as a spot opens.",
+        stock = "I also have %stock% if you need any. Pay what you like, just ask!",
+        order = "Sure! I have %stock%. I'm in %location%, trade me when you're here.",
+        promo = "Add your optional customer message here.",
+        ad = "Wooty Portals open in %location%! Portals to %portals%. Tips start at %price%, pay what you like. PST for an invite!",
+        adStock = "Mage food and water too: %stock%.",
+        announce = "Portal to %destination% opening in %location%! Tips start at %price%. PST for an invite!",
+        announceOpen = "Portal to %destination% is open in %location%! Tips start at %price%. PST for an invite!",
+        announceLast = "Last call! Portal to %destination% in %location% closes in %seconds% seconds. PST now for an invite!",
+    },
+
+    spots = {}, -- [city or zone] = "on top of the bank": added to %location% while standing there
+    goods = {}, -- [itemID] = { sell = bool, price = copper per stack of 20 }
+
+    bar = { point = "CENTER", x = 0, y = 200 },
+
+    stats = { sales = {}, requests = {}, casts = {}, runeBuys = {}, open = {}, openHour = {}, funnel = {}, activity = {} },
+}
+
+local CHAR_DEFAULTS = {
+    remoteCalls = false,
+    channel = true, -- join the WootyPortals community channel at login
+    channelPrompted = false, -- the one-time "join the channel?" question was answered or seen
+    -- channelPromptTries (no default): showings the game closed before they could be read
+    channelWelcomed = false, -- the one-time "joined /N" line was printed
+    channelShown = false, -- the channel was added to the main chat tab once
+    wootyNet = true, -- share data with other Wooty players over the hidden WootyNet channel
+}
+
+local function mergeDefaults(target, defaults)
+    for key, value in pairs(defaults) do
+        if type(value) == "table" then
+            if type(target[key]) ~= "table" then
+                target[key] = {}
+            end
+            mergeDefaults(target[key], value)
+        elseif target[key] == nil then
+            target[key] = value
+        end
+    end
+end
+
+function ns.InitDB()
+    local fresh = type(WootyPortalsDB) ~= "table"
+    if fresh then
+        WootyPortalsDB = {}
+    end
+    mergeDefaults(WootyPortalsDB, DEFAULTS)
+    ns.db = WootyPortalsDB
+    if type(ns.db.newsSeen) ~= "table" then
+        local prior = ns.db.seenVersion
+        -- The 2.0.1 trial recorded the first role to read it for both roles.
+        -- Offer that release once to each. Leave the original value intact.
+        if prior == "2.0.1" then prior = "2.0.0" end
+        if fresh then prior = ns.VERSION end
+        ns.db.newsSeen = { mage = prior, customer = prior }
+    end
+    -- Classify each character before filling in its saved defaults, including
+    -- the first new character played on an upgrading account.
+    local newCharacter = type(WootyPortalsCharDB) ~= "table" or not next(WootyPortalsCharDB)
+    local newSetup = newCharacter or fresh
+    if type(WootyPortalsCharDB) ~= "table" then
+        WootyPortalsCharDB = {}
+    end
+    -- Existing characters keep their choice. Only mage shops join by default.
+    local mage = select(2, UnitClass("player")) == "MAGE"
+    if WootyPortalsCharDB.channel == nil then WootyPortalsCharDB.channel = mage end
+    mergeDefaults(WootyPortalsCharDB, CHAR_DEFAULTS)
+    ns.char = WootyPortalsCharDB
+    ns.char.takeCalls = nil -- the old shop setting never starts an On call shift
+    if not ns.char.tour then
+        if newSetup then ns.char.newsSince = ns.VERSION end
+        ns.char.tour = { done = newSetup and 0 or 1,
+            suggestSharing = mage and newSetup and not ns.char.board or nil }
+    end
+    -- the block list was a comma string; each name moves into the list once
+    if type(ns.db.blockedPlayers) == "string" then
+        for item in ns.db.blockedPlayers:gmatch("[^,]+") do
+            local key, name = ns.BlockKey(item)
+            if key ~= "" and not ns.db.blocked[key] then
+                ns.db.blocked[key] = { name = name, at = time(), reason = "from your old list" }
+            end
+        end
+    end
+    ns.db.blockedPlayers = ""
+    if not mage then return end -- a customer does not migrate seller settings or prune the sales history
+    -- the thank-you now names the tipper; move over anyone still on the old wording
+    if ns.db.messages.tip == "Wooty woot! Thanks for the tip, you're a legend. Come ride again anytime!" then
+        ns.db.messages.tip = DEFAULTS.messages.tip
+    end
+    if not ns.db.recruitTextMigrated then
+        if ns.db.messages.recruit == "Thanks! Need a portal again? /join WootyPortals and ask there." then
+            ns.db.messages.recruit = DEFAULTS.messages.recruit
+        end
+        ns.db.recruitTextMigrated = true
+    end
+    -- "already open" was split into an open line and a closing-soon line
+    if ns.db.messages.inviteOpen == "Wooty woot! Your portal to %destination% is already open with about %seconds% seconds left, so hurry over. I'm in %location%!" then
+        ns.db.messages.inviteOpen = DEFAULTS.messages.inviteOpen
+    end
+    -- customer counts used to mix hand invites into "joined", so start them afresh
+    if not ns.db.stats.funnel.since then
+        ns.db.stats.funnel = { since = time() }
+    end
+    ns.db.autoRemove = nil -- old saved value: the game blocks add-ons from removing party members on a timer, so the setting is gone
+    -- 1.2.0: ban words match whole words; ones saved before keep matching anywhere (Andrew: option A)
+    if not ns.db.blockedWordsWhole then
+        local starred = {}
+        for item in (ns.db.blockedWords or ""):gmatch("[^,]+") do
+            item = item:gsub("^%s+", ""):gsub("%s+$", "")
+            if item ~= "" then
+                starred[#starred + 1] = (item:match("^%*.+%*$") or item:match("^%%.+%%$")) and item or ("*" .. item .. "*")
+            end
+        end
+        ns.db.blockedWords = table.concat(starred, ", ")
+        ns.db.blockedWordsWhole = true
+    end
+    if ns.Match and ns.Match.SetCustom then
+        ns.Match.SetCustom(ns.db)
+    end
+    -- a non-tipper not seen for 90 days is forgotten
+    for key, entry in pairs(ns.db.freeRides) do
+        if type(entry) ~= "table" or time() - (tonumber(entry.last) or 0) > 90 * 86400 then
+            ns.db.freeRides[key] = nil
+        end
+    end
+end
+
+-- The block list's key for a player, and the name trimmed: lowercase, realm
+-- dropped. Names can contain a space ("First Last"); only a hyphen splits a realm.
+function ns.BlockKey(name)
+    name = type(name) == "string" and (name:gsub("^%s+", ""):gsub("%s+$", "")) or ""
+    return (name:match("^([^%-]+)") or ""):gsub("%s+$", ""):lower(), name
+end
+
+function ns.DefaultMessage(key)
+    return DEFAULTS.messages[key]
+end
+
+---------------------------------------------------------------------------
+-- Output
+---------------------------------------------------------------------------
+function ns.Print(message)
+    print("|cff69ccf0[Wooty Portals]|r " .. tostring(message))
+end
+
+function ns.Money(copper)
+    copper = math.floor(tonumber(copper) or 0)
+    local gold = math.floor(copper / 10000)
+    local silver = math.floor((copper % 10000) / 100)
+    local rest = copper % 100
+    local parts = {}
+    if gold > 0 then
+        parts[#parts + 1] = gold .. "g"
+    end
+    if silver > 0 then
+        parts[#parts + 1] = silver .. "s"
+    end
+    if rest > 0 or #parts == 0 then
+        parts[#parts + 1] = rest .. "c"
+    end
+    return table.concat(parts, " ")
+end
+
+-- "1g 50s", "30s", "25" (bare numbers are silver) -> copper
+function ns.ParseMoney(text)
+    text = (text or ""):lower()
+    local gold = tonumber(text:match("(%d+)%s*g")) or 0
+    local silver = tonumber(text:match("(%d+)%s*s")) or 0
+    local copper = tonumber(text:match("(%d+)%s*c")) or 0
+    if gold == 0 and silver == 0 and copper == 0 then
+        silver = tonumber(text:match("(%d+)")) or 0
+    end
+    return gold * 10000 + silver * 100 + copper
+end
+
+---------------------------------------------------------------------------
+-- Client helpers. Forever answers with Retail's C_* namespaces; older Classic
+-- clients still have the globals, so each helper tries both.
+---------------------------------------------------------------------------
+function ns.IsSecret(...)
+    if not issecretvalue then
+        return false
+    end
+    for i = 1, select("#", ...) do
+        if issecretvalue((select(i, ...))) then
+            return true
+        end
+    end
+    return false
+end
+
+function ns.ChatLocked()
+    if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown then
+        return C_ChatInfo.InChatMessagingLockdown() and true or false
+    end
+    return false
+end
+
+-- Visible chat has no delivery receipt. A successful local call normally
+-- returns nothing; a protected-action refusal can also return nothing.
+-- Only recurring posts pass a repeat key. A manual advert can always retry.
+local refusedRepeats, reportedRefusal = {}, false
+function ns.SendChat(text, chatType, target, repeatKey, manual)
+    if ns.IsSecret(text, target) or type(text) ~= "string" or text == "" then return false end
+    if repeatKey and refusedRepeats[repeatKey] and not manual then return false end
+    -- WootyNet carries add-on data only: never visible chat
+    if chatType == "CHANNEL" and ns.Net and ns.Net.IsSlot(target) then return false end
+    local send = (C_ChatInfo and C_ChatInfo.SendChatMessage) or SendChatMessage
+    local ok, result = ns.Guarded("SendChatMessage", send, text:sub(1, 255), chatType, nil, target)
+    if ok and not ns.IsSecret(result) and (result == nil or result == true or result == 0) then return true end
+    if repeatKey then refusedRepeats[repeatKey] = true end
+    if not reportedRefusal then
+        reportedRefusal = true
+        ns.Print("The game didn't allow Wooty to send a chat message. Type it yourself, or use the Ad button to retry an advert.")
+    end
+    return false
+end
+
+function ns.TrySendChat(text, chatType, target)
+    if ns.ChatLocked() then return false end
+    return ns.SendChat(text, chatType, target)
+end
+
+function ns.Whisper(name, text)
+    if ns.IsSecret(name) or type(name) ~= "string" or name == "" then return false end
+    return ns.SendChat(text, "WHISPER", name)
+end
+
+-- A player's whole name. On Forever UnitName gives only the first name
+-- (a first name) while chat gives the full name; UnitFullName returns the
+-- surname as its second value. Elsewhere that second value is a realm.
+function ns.UnitName(unit)
+    local first, second
+    if UnitFullName then
+        first, second = UnitFullName(unit)
+    end
+    if first == nil then
+        first = UnitName(unit)
+    end
+    if ns.IsSecret(first, second) or type(first) ~= "string" or first == "" then
+        return nil
+    end
+    if type(second) == "string" and second ~= "" and not first:find(" ", 1, true) then
+        local squashed = second:gsub("%s", "")
+        local realm = (GetNormalizedRealmName and GetNormalizedRealmName()) or (GetRealmName and GetRealmName()) or ""
+        if squashed ~= (realm or ""):gsub("%s", "") then
+            return first .. " " .. second
+        end
+    end
+    return first
+end
+
+function ns.Invite(name)
+    if C_PartyInfo and C_PartyInfo.InviteUnit then
+        C_PartyInfo.InviteUnit(name)
+    else
+        InviteUnit(name)
+    end
+end
+
+-- Calls a protected client function; true only if it neither errored nor was
+-- refused. A refused call doesn't error: the client fires ADDON_ACTION_BLOCKED
+-- (or _FORBIDDEN) during it instead, which this frame catches. Each caller says
+-- where it may run; most protected calls need a click or key press.
+local currentGuard
+local refusalWatch = CreateFrame("Frame")
+for _, event in ipairs({ "ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN" }) do
+    pcall(refusalWatch.RegisterEvent, refusalWatch, event)
+end
+refusalWatch:SetScript("OnEvent", function(_, event, addon, func)
+    if not currentGuard or ns.IsSecret(addon) or addon ~= ADDON then return end
+    if ns.IsSecret(func) or type(func) ~= "string" then func = "UNKNOWN()" end
+    local short = func:match("([%w_]+)%s*%(") or func:match("([%w_]+)$")
+    local guard = currentGuard
+    while guard do
+        if not guard.name or not short or short == "UNKNOWN" or short == guard.name then
+            guard.blocked = event .. " " .. func
+        else
+            guard.other = event .. " " .. func
+        end
+        guard = guard.parent
+    end
+end)
+
+local function guarded(name, fn, ...)
+    if type(fn) ~= "function" then return false, nil, "API unavailable" end
+    local call = { name = name, parent = currentGuard }
+    currentGuard = call
+    local ok, result = pcall(fn, ...)
+    currentGuard = call.parent
+    if call.blocked then return false, result, call.blocked end
+    if not ok then
+        local detail = not ns.IsSecret(result) and type(result) == "string" and result or "Lua error"
+        return false, result, detail
+    end
+    return true, result, call.other
+end
+
+-- An optional API name narrows attribution to that function. Anonymous
+-- wrappers keep the conservative behavior, as do UNKNOWN() refusals.
+function ns.Guarded(fn, ...)
+    if type(fn) == "string" then return guarded(fn, ...) end
+    return guarded(nil, fn, ...)
+end
+
+-- Removes someone from the party; true if the game took it. Only ever called
+-- from the x button's click: the client blocks it without a hardware event, so
+-- never call it from a timer or an event.
+function ns.Uninvite(name)
+    return ns.Guarded((C_PartyInfo and C_PartyInfo.UninviteUnit) or UninviteUnit, name)
+end
+
+function ns.SpellName(spellID)
+    if C_Spell and C_Spell.GetSpellName then
+        return C_Spell.GetSpellName(spellID)
+    elseif GetSpellInfo then
+        return (GetSpellInfo(spellID))
+    end
+end
+
+function ns.SpellTexture(spell)
+    if C_Spell and C_Spell.GetSpellTexture then
+        return C_Spell.GetSpellTexture(spell)
+    elseif GetSpellTexture then
+        return (GetSpellTexture(spell))
+    end
+end
+
+-- Looking a spell up by NAME only resolves for spells in the player's own
+-- spellbook, which makes it a rank- and ID-independent "do I know this" test.
+local function knownSpellByName(name)
+    if C_Spell and C_Spell.GetSpellInfo then
+        local info = C_Spell.GetSpellInfo(name)
+        if info then
+            return info.spellID, info.iconID
+        end
+    elseif GetSpellInfo then
+        local found, _, icon, _, _, _, spellID = GetSpellInfo(name)
+        if found then
+            return spellID, icon
+        end
+    end
+end
+
+local function spellKnownByID(spellID)
+    if not spellID then
+        return nil
+    end
+    if IsPlayerSpell then
+        return IsPlayerSpell(spellID) and true or false
+    elseif IsSpellKnown then
+        return IsSpellKnown(spellID) and true or false
+    elseif C_SpellBook and C_SpellBook.IsSpellKnown then
+        return C_SpellBook.IsSpellKnown(spellID) and true or false
+    end
+    return nil -- no way to ask on this client
+end
+
+ns.SpellKnownByID = spellKnownByID
+
+-- Works out which portals this character can cast.
+function ns.RefreshPortals()
+    local faction = UnitFactionGroup("player")
+    ns.myPortals = {}
+    for _, city in ipairs(ns.CITIES) do
+        city.mine = not city.later and (city.faction == "Both" or city.faction == faction)
+        city.spellName = "Portal: " .. city.key
+        city.known = false
+        if city.mine then
+            local fallbackID = (faction == "Horde" and city.hordeSpellID) or city.spellID
+            local spellID, icon = knownSpellByName(city.spellName)
+            if spellID and spellKnownByID(spellID) == false then
+                spellID = nil
+            end
+            if not spellID and spellKnownByID(fallbackID) then
+                spellID = fallbackID
+            end
+            city.known = spellID and true or false
+            city.mine = city.known or not city.maybe
+            city.castID = spellID or fallbackID
+            -- the client's own name for it, which /cast needs on a non-English client
+            local castName = city.castID and ns.SpellName(city.castID)
+            city.castName = (not ns.IsSecret(castName) and type(castName) == "string" and castName ~= "") and castName
+                or city.spellName
+            -- a "maybe" portal this character doesn't know has no spell ID at all
+            city.icon = icon or (city.castID and ns.SpellTexture(city.castID))
+                or "Interface\\Icons\\Spell_Arcane_PortalOrgrimmar"
+        end
+        if city.mine then
+            ns.myPortals[#ns.myPortals + 1] = city
+        end
+    end
+end
+
+function ns.DestEnabled(key)
+    local city = ns.CityByKey[key]
+    if not city or not city.known then
+        return false
+    end
+    return ns.db.destinations[key] ~= false
+end
+
+function ns.MyZone()
+    local zone = GetRealZoneText and GetRealZoneText()
+    if ns.IsSecret(zone) then return "" end
+    if not zone or zone == "" then
+        zone = GetZoneText and GetZoneText()
+        if ns.IsSecret(zone) then return "" end
+    end
+    return zone or ""
+end
+
+-- The portal city with this zone name, or nil for anywhere else.
+function ns.CityForZone(zone)
+    for _, city in ipairs(ns.CITIES) do
+        for _, name in ipairs(city.zones) do
+            if name == zone then
+                return city.key
+            end
+        end
+    end
+    return nil
+end
+
+-- The portal city the player is standing in, or nil out in the world.
+function ns.MyCity()
+    local zone = ns.MyZone()
+    local subZone = GetSubZoneText and GetSubZoneText()
+    if ns.IsSecret(subZone) or not subZone then subZone = "" end
+    for _, city in ipairs(ns.CITIES) do
+        for _, name in ipairs(city.zones) do
+            if name == zone then
+                return city.key
+            end
+        end
+        -- a town only counts as a portal city for mages who can port to it
+        if city.maybe and not city.known then
+        elseif city.key == zone or (subZone ~= "" and subZone:find(city.key, 1, true)) then
+            return city.key
+        end
+    end
+    return nil
+end
+
+-- Where a customer should walk to: the city, or "Kargath, Badlands" out in the
+-- world, plus the spot note saved for this place ("on top of the bank").
+function ns.Where()
+    local place = ns.MyCity()
+    local key = place or ns.MyZone()
+    if not place then
+        local subZone = GetSubZoneText and GetSubZoneText() or ""
+        place = (subZone ~= "" and subZone ~= key) and (subZone .. ", " .. key) or key
+    end
+    local spot = ns.db.spots and ns.db.spots[key]
+    if spot and spot ~= "" then
+        place = place .. ", " .. spot
+    end
+    return place
+end
+
+function ns.SetSpot(text)
+    text = (text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    ns.db.spots = ns.db.spots or {}
+    ns.db.spots[ns.MyCity() or ns.MyZone()] = text ~= "" and text or nil
+end
+
+-- Fills %destination%, %location%, %subzone%, %name%, %tip%, %stock% and %price%.
+function ns.Format(text, values)
+    values = values or {}
+    local fill = {
+        destination = values.destination or "your destination",
+        location = ns.Where(),
+        subzone = (GetSubZoneText and GetSubZoneText()) or "",
+        name = values.name or "",
+        tip = values.tip or "",
+        stock = values.stock or "",
+        portals = values.portals or "",
+        seconds = values.seconds or "",
+        price = ns.Money(ns.db.portalPrice or 0),
+    }
+    return (text:gsub("%%(%a+)%%", function(key)
+        return fill[key:lower()]
+    end))
+end
+
+-- Alert sounds to choose from: { key, label, sound file or game sound id }.
+ns.SOUNDS = {
+    { "wooty", "Wooty woot!", "Interface\\AddOns\\WootyPortals\\Sounds\\wooty-woot.mp3" },
+    { "ready", "Ready check", 8960 },
+    { "warning", "Raid warning", 8959 },
+    { "ping", "Map ping", 3175 },
+    { "auction", "Auction bell", 5274 },
+}
+
+-- force plays it even with alerts turned off, for previewing in the options.
+function ns.PlayAlert(force)
+    if not (ns.db.sound or force) then
+        return
+    end
+    local sound = ns.SOUNDS[1][3]
+    for _, option in ipairs(ns.SOUNDS) do
+        if option[1] == ns.db.alertSound then
+            sound = option[3]
+        end
+    end
+    if type(sound) == "string" then
+        -- a file that can't be played (missing, or added without restarting the game) falls back to the ready check
+        if PlaySoundFile and PlaySoundFile(sound, "Master") then
+            return
+        end
+        sound = 8960
+    end
+    if PlaySound then
+        PlaySound(sound, "Master")
+    end
+end
