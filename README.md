@@ -3,17 +3,20 @@
 A World of Warcraft: Forever add-on for mages who sell portals and the players who buy them.
 Download it from [CurseForge](https://www.curseforge.com/wow/addons/wooty-portals).
 
-This repository holds the add-on's source as released on CurseForge (currently 2.1.2), MIT-licensed.
+This repository holds the add-on's source as released on CurseForge, MIT-licensed, and is updated with each release.
 It targets WoW: Forever 1.60.1 (`## Interface: 16001`).
+
+Questions, ideas or a bug? Join the [GuidesForGamers Discord](https://discord.gg/kUDCVyyY2u), or open an issue.
 
 ## Contributing
 
-Fork the repository, make your change and open a pull request against `main`. Please:
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says what to include
+and how changes reach a CurseForge release.
 
-- keep each pull request to one change, and say what it fixes or adds and how you tested it in game;
-- note anything that changes what Wooty sends to other players (WootyNet, the leaderboard, whispers).
+## The Wooty family
 
-Changes are reviewed and tested before they go into a CurseForge release. This repository is updated with each release.
+Making your own Wooty add-on? [FAMILY.md](FAMILY.md) covers naming, the W logo, how Wooty add-ons
+talk in game (WootyNet), and a starter add-on to copy.
 
 ## Install from source
 
