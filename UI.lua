@@ -2021,6 +2021,15 @@ local function minimapSettings()
     return ns.customerMode and ns.char.customer or ns.db
 end
 
+-- The faction's portal spell icon, or Wooty's own if picked in Settings (2.2.1).
+function UI.MinimapIcon()
+    if ns.db and ns.db.minimapIcon == "wooty" then
+        return ns.ICON
+    end
+    return UnitFactionGroup("player") == "Alliance" and "Interface\\Icons\\Spell_Arcane_PortalStormwind"
+        or "Interface\\Icons\\Spell_Arcane_PortalOrgrimmar"
+end
+
 local function placeMinimapButton()
     if minimapButton:GetParent() ~= Minimap then
         return -- another add-on has taken it into its own panel
@@ -2063,7 +2072,7 @@ local function createMinimapButton()
     button.icon = button:CreateTexture(nil, "ARTWORK")
     button.icon:SetSize(20, 20)
     button.icon:SetPoint("TOPLEFT", 7, -5)
-    button.icon:SetTexture(ns.ICON)
+    button.icon:SetTexture(UI.MinimapIcon())
     button.icon:SetTexCoord(0.05, 0.95, 0.05, 0.95)
     local border = button:CreateTexture(nil, "OVERLAY")
     border:SetSize(53, 53)
@@ -2103,6 +2112,7 @@ function UI.MinimapButton()
         end
         createMinimapButton()
     end
+    minimapButton.icon:SetTexture(UI.MinimapIcon())
     if minimapSettings().minimapButton then
         minimapButton:Show()
     else

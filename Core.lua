@@ -2,13 +2,21 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.2.0"
--- Wooty's own icon (original art, design/export-logo.cjs): the .toc, minimap button and title bar
+ns.VERSION = "2.2.1"
+-- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.2.1",
+        { mage = {
+            text = "The minimap button shows the portal icon again: Orgrimmar for Horde, Stormwind for Alliance. To keep the Wooty icon there instead, pick Wooty under Minimap button icon in Settings › General. The game's add-on list and Wooty's windows keep the Wooty icon.",
+            button = "General settings", open = function() ns.Options.Toggle("general") end,
+          },
+          customer = "The minimap button shows the portal icon again: Orgrimmar for Horde, Stormwind for Alliance." },
+    },
     {
         version = "2.2.0",
         { mage = {
@@ -316,6 +324,7 @@ local DEFAULTS = {
     barShown = true,
     minimapButton = true, -- the button on the minimap's edge (UI.MinimapButton)
     minimapAngle = 215, -- where it sits on the edge, in degrees: 0 right, 90 top
+    minimapIcon = "portal", -- the minimap button's icon: "portal" (your faction's portal spell) or "wooty" (2.2.1)
 
     runeCost = 1800, -- what one Rune of Portals costs you, in copper; taken off tips to show profit
     runeWarn = 5, -- say so after a portal leaves fewer runes than this; 0 never warns
