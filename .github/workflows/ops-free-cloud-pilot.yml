@@ -1,0 +1,37 @@
+name: Ops free cloud pilot
+on:
+  push:
+    branches: [ops/free-cloud-pilot-20261213]
+permissions:
+  contents: read
+jobs:
+  linux-pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install public Linux tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends luajit ffmpeg
+          uname -m
+          nproc
+          free -m
+      - name: Verify public Portals package
+        run: |
+          python3 .github/ops-free-pilot/measure.py portals python3 .github/ops-free-pilot/package_check.py "$RUNNER_TEMP/WootyPortals.zip"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.23.1
+      - name: Install pinned public render dependencies
+        working-directory: .github/ops-free-pilot
+        run: |
+          npm ci --no-audit --no-fund
+          node --input-type=module -e 'import {ensureBrowser} from "@remotion/renderer"; await ensureBrowser();'
+      - name: Render and verify the synthetic clip
+        working-directory: .github/ops-free-pilot
+        run: |
+          python3 measure.py render node render.mjs "$RUNNER_TEMP/fixture.mp4"
+          python3 qa.py "$RUNNER_TEMP/fixture.mp4"
