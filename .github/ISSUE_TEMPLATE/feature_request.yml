@@ -1,0 +1,26 @@
+name: Feature request
+description: An idea for Wooty Portals.
+labels: [enhancement]
+body:
+  - type: dropdown
+    id: who
+    attributes:
+      label: Who would it help?
+      options:
+        - Mages selling portals
+        - Customers buying portals
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: What should Wooty do, and how would you use it in game?
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What you do today
+      description: How you handle this now, and what gets in the way.

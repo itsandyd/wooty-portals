@@ -1,0 +1,50 @@
+name: Bug report
+description: Something in Wooty Portals doesn't work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please leave out other players' names when you paste chat.
+  - type: input
+    id: version
+    attributes:
+      label: Wooty Portals version
+      description: Shown in the Settings title (`/wooty`).
+      placeholder: "2.1.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: Were you selling or buying?
+      options:
+        - Selling portals as a mage
+        - Buying a portal as a customer
+        - Both, or not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: chat-line
+    attributes:
+      label: Chat line (for a missed or wrong invite)
+      description: The line exactly as it was typed, and what `/wooty test <message>` said about it.
+      render: text
+  - type: textarea
+    id: errors
+    attributes:
+      label: Error text
+      description: Any Lua error, with `/console scriptErrors 1` turned on.
+      render: text
+  - type: input
+    id: other-addons
+    attributes:
+      label: Other add-ons
+      description: Any other add-ons that might be involved (chat, group or channel add-ons).
