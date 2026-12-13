@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: |cff69ccf0Wooty|r Example
+## Notes: The smallest Wooty family add-on. Copy it and make it yours.
+## Author: Your name
+## Version: 0.1.0
+## SavedVariables: WootyExampleDB
+
+WootyExample.lua
