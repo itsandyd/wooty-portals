@@ -5,11 +5,15 @@ local Board, T = {}, ns.Transport
 ns.Board = Board
 
 local DAY, EXPIRY, MAX_PEERS = 86400, 30 * 86400, 500
+-- Relays (2.2.0): rows heard first-hand in the last week are passed on to
+-- someone who asks, a few at a time; see the V and Z handlers for the rules.
+local RELAY_AGE, RELAY_BUNDLE, RELAY_PER_VIA, MAX_RELAYED = 7 * DAY, 6, 25, 250
 -- Generous outer limits for a first sample with no previous observation.
 local WOW_LAUNCH, MAX_TIP_COPPER = 1101168000, 100000000000
 local board, cache, realm
 local generation, nextSale, salePending, publishedTips = 0, 0, false, nil
 local nextRequest, pending = 0, {}
+local askedAt, relayCounts = nil, {}
 local latestPublication
 local started, changes = false, 0
 
@@ -17,7 +21,7 @@ local started, changes = false, 0
 function Board.Changes() return changes end
 
 -- Said once per mage whose sharing was switched on by default (2.1.1).
-Board.NOTICE = "Leaderboard sharing is now on for this mage. Other Wooty players see your character name, level, Wooty version, gold tipped and paid rides this week and all time, and how many customers you've had. Never customer names or chat. To turn it off, untick Share my numbers in Settings › Stats, or type /wooty share off."
+Board.NOTICE = "Leaderboard sharing is now on for this mage. Other Wooty players see your character name, level, Wooty version, gold tipped and paid rides this week and all time, and how many customers you've had. Never customer names or chat. Wooty players who see your row may pass it on to other Wooty players on your realm. To turn it off, untick Share my numbers in Settings › Stats, or type /wooty share off."
 
 local function now()
     return GetServerTime and GetServerTime() or time()
@@ -107,6 +111,9 @@ local function initialize()
         board.cache = { scope = scope, rows = {}, hidden = {} }
     end
     cache = board.cache
+    -- relayed: rows passed on by others; withdrawn: who we heard turn sharing
+    -- off, and when; passed: withdrawals passed on by others.
+    cache.relayed, cache.withdrawn, cache.passed = cache.relayed or {}, cache.withdrawn or {}, cache.passed or {}
     -- A 2.1.0 save marks a channel row with channelRowUntil only: keep
     -- repeating its withdrawal until that row could have expired.
     if cache.channelRowUntil and cache.channelRowUntil > now() and not cache.recallUntil then
@@ -480,6 +487,15 @@ end
 -- Bound stored peers independent of UI or sharing. Expired rows cannot veto
 -- a fresh sample after a long absence or survive the next login indefinitely.
 local function prune(stamp)
+    for key, row in pairs(cache.relayed) do
+        if stamp - row.seen >= EXPIRY then cache.relayed[key] = nil end
+    end
+    for key, gone in pairs(cache.withdrawn) do
+        if stamp - gone.seen >= EXPIRY then cache.withdrawn[key] = nil end
+    end
+    for key, gone in pairs(cache.passed) do
+        if stamp - gone.seen >= EXPIRY then cache.passed[key] = nil end
+    end
     local count, oldest = 0, nil
     for key, row in pairs(cache.rows) do
         if stamp - row.seen >= EXPIRY then
@@ -492,39 +508,52 @@ local function prune(stamp)
     return count, oldest
 end
 
+-- Totals that could be true of a row heard at stamp.
+local function plausible(row, stamp)
+    local _, start = weekAt(stamp)
+    local priorTips, priorCopper = row.lifeTips - row.weekTips, row.lifeCopper - row.weekCopper
+    return not (priorTips < 0 or row.buyers > row.lifeTips or priorCopper < priorTips
+        or (priorTips == 0 and priorCopper ~= 0) or row.weekCopper < row.weekTips
+        or row.weekCopper > row.weekTips * MAX_TIP_COPPER or priorCopper > priorTips * MAX_TIP_COPPER
+        or row.lifeTips > (stamp - WOW_LAUNCH) / 60 + 60
+        or row.weekTips > math.max(60, math.ceil((stamp - start) / 60)))
+end
+
+-- Count increases whose entire observation interval lies in the last
+-- hour. After a longer absence, allow a minute per newly reported ride.
+-- At most 60 positive increments can be retained, independent of pings.
+-- Returns the increase and the rises still inside the hour; old is untouched.
+local function growth(old, row, stamp)
+    local delta = math.max(0, row.lifeTips - old.lifeTips)
+    if old.week == weekAt(stamp) then delta = math.max(delta, row.weekTips - old.weekTips) end
+    local elapsed = math.max(0, stamp - old.seen)
+    if delta > math.max(60, math.ceil(elapsed / 60)) then return nil end
+    local total, kept = delta, {}
+    for _, rise in ipairs(old.rises or {}) do
+        if stamp - rise.start < 3600 then
+            kept[#kept + 1], total = rise, total + rise.tips
+        end
+    end
+    if elapsed < 3600 and delta > 0 and total > 60 then return nil end
+    return delta, kept, elapsed
+end
+
 T.On("R", function(row, sender)
     if not cache then return T.RejectBoardRow("uninitialized") end
     if not localPeer(sender) then return T.RejectBoardRow("realm") end
     local key, stamp = T.Key(sender), now()
-    local week, start = weekAt(stamp)
+    local week = weekAt(stamp)
     if cache.hidden[key] then return T.RejectBoardRow("hidden") end
     if row.week ~= week then return T.RejectBoardRow("week") end
-    local priorTips, priorCopper = row.lifeTips - row.weekTips, row.lifeCopper - row.weekCopper
-    if priorTips < 0 or row.buyers > row.lifeTips or priorCopper < priorTips
-        or (priorTips == 0 and priorCopper ~= 0) or row.weekCopper < row.weekTips
-        or row.weekCopper > row.weekTips * MAX_TIP_COPPER or priorCopper > priorTips * MAX_TIP_COPPER
-        or row.lifeTips > (stamp - WOW_LAUNCH) / 60 + 60
-        or row.weekTips > math.max(60, math.ceil((stamp - start) / 60)) then return T.RejectBoardRow("totals") end
+    if not plausible(row, stamp) then return T.RejectBoardRow("totals") end
     local count, oldest = prune(stamp)
     local old = cache.rows[key]
-    -- Count increases whose entire observation interval lies in the last
-    -- hour. After a longer absence, allow a minute per newly reported ride.
-    -- At most 60 positive increments can be retained, independent of pings.
-    local rises = old and old.rises or {}
+    local rises = {}
     if old then
-        local delta = math.max(0, row.lifeTips - old.lifeTips)
-        if old.week == week then delta = math.max(delta, row.weekTips - old.weekTips) end
-        local elapsed = math.max(0, stamp - old.seen)
-        if delta > math.max(60, math.ceil(elapsed / 60)) then return T.RejectBoardRow("growth") end
-        local total = delta
-        for i = #rises, 1, -1 do
-            if stamp - rises[i].start >= 3600 then table.remove(rises, i)
-            else total = total + rises[i].tips end
-        end
-        if elapsed < 3600 and delta > 0 then
-            if total > 60 then return T.RejectBoardRow("growth") end
-            rises[#rises + 1] = { start = old.seen, tips = delta }
-        end
+        local delta, kept, elapsed = growth(old, row, stamp)
+        if not delta then return T.RejectBoardRow("growth") end
+        rises = kept
+        if elapsed < 3600 and delta > 0 then rises[#rises + 1] = { start = old.seen, tips = delta } end
     elseif count >= MAX_PEERS then
         cache.rows[oldest] = nil
     end
@@ -542,6 +571,8 @@ T.On("R", function(row, sender)
     saved.name, saved.seen, saved.high = sender, stamp, high
     saved.rises, saved.reset = rises, reset
     cache.rows[key] = saved
+    -- First-hand beats anything passed on, and sharing is back on.
+    cache.relayed[key], cache.withdrawn[key], cache.passed[key] = nil, nil, nil
 end)
 
 -- A channel refused after its sends looked fine (Forever can answer
@@ -557,9 +588,210 @@ T.OnChannelLost(function()
     if ns.MageCalls and ns.MageCalls.OfferChanged then ns.MageCalls.OfferChanged() end
 end)
 
+-- A withdrawal at or after seen, unless whoever passed it on is now blocked.
+local function covers(gone, seen)
+    return gone ~= nil and gone.seen >= seen and not (gone.via and ns.Shop.IsBlocked(gone.via))
+end
+
+-- Remember a withdrawal for 30 days, so no relay older than it brings the row
+-- back. via: who passed it on (nil: heard from the mage). The two kinds are
+-- kept apart: passed-on ones can't replace or push out ones heard first-hand,
+-- and only those are passed on again. A marker pushed out while a row from
+-- before it could still be relayed leaves a cutoff no relay may be older than.
+local function tombstone(key, name, seen, via)
+    local list = via and cache.passed or cache.withdrawn
+    local gone = list[key]
+    if covers(gone, seen) then return end
+    if not gone then
+        local count, oldest = 0, nil
+        for k, g in pairs(list) do
+            count = count + 1
+            if not oldest or g.seen < list[oldest].seen then oldest = k end
+        end
+        if count >= (via and MAX_RELAYED or MAX_PEERS) then
+            local evicted = list[oldest].seen
+            if now() - evicted < RELAY_AGE then cache.relayFloor = math.max(cache.relayFloor or 0, evicted) end
+            list[oldest] = nil
+        end
+    end
+    list[key] = { name = name, seen = seen, via = via, viaKey = via and T.Key(via) }
+end
+
+-- A row heard first-hand before a later withdrawal isn't shown or passed on,
+-- but stays as the yardstick for relays (totals that can't go down). The row
+-- keeps its own mark, so it stays hidden even if the marker list drops it.
+local function withdrawnSince(key, row)
+    return covers(cache.withdrawn[key], row.seen) or covers(cache.passed[key], row.seen)
+        or covers(row.withdrawn, row.seen)
+end
+
 T.On("W", function(_, sender)
-    if cache and localPeer(sender) then cache.rows[T.Key(sender)] = nil end
+    if not cache or not localPeer(sender) then return end
+    local key = T.Key(sender)
+    cache.rows[key], cache.relayed[key] = nil, nil
+    tombstone(key, sender, now())
 end)
+
+-- Relays (V rows, Z withdrawals). Anyone can claim anything about a mage who
+-- isn't here, so: only by whisper, only just after our own request, a few
+-- per relayer; never about us, the relayer itself, or a hidden or blocked
+-- mage; never older than what we heard first-hand (direct rows win, and
+-- totals we saw can't go down); shown grey with the relayer's name.
+local function rejectRelay(why) T.RejectBoardRow("relay-" .. why) end
+
+local function relayGate(data, sender)
+    if not cache then return nil, "uninitialized" end
+    if not localPeer(sender) then return nil, "realm" end
+    local via = T.Key(sender)
+    if cache.hidden[via] then return nil, "hidden" end
+    if not askedAt or GetTime() - askedAt > 120 then return nil, "unasked" end
+    relayCounts[via] = (relayCounts[via] or 0) + 1
+    if relayCounts[via] > RELAY_BUNDLE + 2 then return nil, "rate" end
+    local key = T.Key(data.subject)
+    if not key or not localPeer(data.subject) or key == via or key == T.Key(T.UnitIdentity("player"))
+        or cache.hidden[key] or ns.Shop.IsBlocked(data.subject) then return nil, "subject" end
+    local stamp = now()
+    if data.seen > stamp + 60 then return nil, "age" end
+    return key, nil, via, stamp
+end
+
+-- A cached relay counts only while its relayer isn't blocked.
+local function liveRelay(key)
+    local held = cache.relayed[key]
+    return held and not ns.Shop.IsBlocked(held.via) and held or nil
+end
+
+T.On("V", function(row, sender)
+    local key, why, via, stamp = relayGate(row, sender)
+    if not key then return rejectRelay(why) end
+    local seen = row.seen
+    if stamp - seen >= RELAY_AGE then return rejectRelay("age") end
+    if row.week ~= weekAt(seen) or not plausible(row, seen) then return rejectRelay("totals") end
+    local direct = cache.rows[key]
+    if seen <= (cache.relayFloor or 0) or covers(cache.withdrawn[key], seen) or covers(cache.passed[key], seen)
+        or (direct and covers(direct.withdrawn, seen)) then
+        return rejectRelay("withdrawn")
+    end
+    if direct then
+        if direct.seen >= seen then return rejectRelay("older") end
+        -- Not below the highest totals we've seen first-hand (so a mage whose
+        -- counters went backwards can't regain a rank through a relay).
+        local high = direct.high or direct
+        for _, field in ipairs({ "lifeTips", "lifeCopper", "buyers", "weekTips", "weekCopper" }) do
+            local weekly = field == "weekTips" or field == "weekCopper"
+            if (not weekly or direct.week == row.week) and row[field] < (high[field] or direct[field]) then
+                return rejectRelay("backwards")
+            end
+        end
+        if not growth(direct, row, seen) then return rejectRelay("growth") end
+    end
+    local held = liveRelay(key)
+    if held and held.seen >= seen then return rejectRelay("older") end
+    local mine, total, oldest = 0, 0, nil
+    for k, r in pairs(cache.relayed) do
+        total = total + 1
+        if r.viaKey == via and k ~= key then mine = mine + 1 end
+        if not oldest or r.seen < cache.relayed[oldest].seen then oldest = k end
+    end
+    if mine >= RELAY_PER_VIA then return rejectRelay("cap") end
+    if not cache.relayed[key] and total >= MAX_RELAYED then cache.relayed[oldest] = nil end
+    local saved = {}
+    for field, value in pairs(row) do saved[field] = value end
+    saved.subject, saved.name, saved.via, saved.viaKey = nil, T.Identity(row.subject), sender, via
+    cache.relayed[key] = saved
+end)
+
+-- A withdrawal passed on hides every row heard before it. A false one can
+-- only hide a mage until they're next heard first-hand. It isn't passed on
+-- again: only withdrawals heard from the mage are.
+T.On("Z", function(data, sender)
+    local key, why, via, stamp = relayGate(data, sender)
+    if not key then return rejectRelay(why) end
+    if stamp - data.seen >= EXPIRY then return rejectRelay("age") end
+    local direct, held = cache.rows[key], cache.relayed[key]
+    -- A withdrawal heard the same second as a row wins, as for relayed rows.
+    if direct and direct.seen > data.seen then return rejectRelay("older") end
+    if held and held.seen <= data.seen then cache.relayed[key] = nil end
+    if direct and not covers(direct.withdrawn, data.seen) then
+        direct.withdrawn = { seen = data.seen, via = sender, viaKey = via }
+    end
+    tombstone(key, T.Identity(data.subject), data.seen, sender)
+end)
+
+local function relayAware(version)
+    local major, minor = tostring(version or ""):match("^(%d+)%.(%d+)%.")
+    return not major or tonumber(major) > 2 or (tonumber(major) == 2 and tonumber(minor) >= 2)
+end
+
+-- Answering someone's request: pass on a few withdrawals and rows we heard
+-- first-hand (rows from the last week), at most once per asker per 30
+-- minutes and to two askers a minute. Nothing passed on to us goes further,
+-- so a made-up row or withdrawal never travels past whom its maker sends it.
+local relayBundles, relayedTo, forwarded = {}, {}, {}
+local function relay(asker, token)
+    local key, tick, stamp = T.Key(asker), GetTime(), now()
+    for k, untilAt in pairs(relayedTo) do
+        if untilAt <= tick then relayedTo[k] = nil end
+    end
+    if relayedTo[key] then return end
+    for i = #relayBundles, 1, -1 do
+        if tick - relayBundles[i] >= 60 then table.remove(relayBundles, i) end
+    end
+    if #relayBundles >= 2 or not relayAware(cache.rows[key] and cache.rows[key].version) then return end
+    local tombs, rows = {}, {}
+    for k in pairs(forwarded) do
+        if not cache.withdrawn[k] then forwarded[k] = nil end
+    end
+    for k, gone in pairs(cache.withdrawn) do
+        if k ~= key and stamp - gone.seen < EXPIRY then tombs[#tombs + 1] = { key = k, gone = gone } end
+    end
+    -- The withdrawals passed on longest ago (or never) first, newest among those.
+    table.sort(tombs, function(a, b)
+        local x, y = forwarded[a.key] or -1, forwarded[b.key] or -1
+        if x ~= y then return x < y end
+        if a.gone.seen ~= b.gone.seen then return a.gone.seen > b.gone.seen end
+        return a.key < b.key
+    end)
+    for k, row in pairs(cache.rows) do
+        if k ~= key and stamp - row.seen < RELAY_AGE and not row.reset and not ns.Shop.IsBlocked(row.name)
+            and not withdrawnSince(k, row) then
+            rows[#rows + 1] = { key = k, row = row }
+        end
+    end
+    -- A random few, so several answers to the same request cover more mages.
+    table.sort(rows, function(a, b) return a.key < b.key end)
+    for i = #rows, 2, -1 do
+        local j = math.random(i)
+        rows[i], rows[j] = rows[j], rows[i]
+    end
+    local outgoing = {}
+    for i = 1, math.min(2, #tombs) do
+        local item = tombs[i]
+        outgoing[#outgoing + 1] = { "Z", { subject = item.gone.name, seen = item.gone.seen },
+            function() return cache.withdrawn[item.key] == item.gone end,
+            function() forwarded[item.key] = GetTime() end }
+    end
+    for i = 1, math.min(RELAY_BUNDLE - #outgoing, #rows) do
+        local item, r = rows[i], rows[i].row
+        outgoing[#outgoing + 1] = { "V", { subject = r.name, seen = r.seen, level = r.level, week = r.week,
+            weekCopper = r.weekCopper, weekTips = r.weekTips, lifeCopper = r.lifeCopper, lifeTips = r.lifeTips,
+            buyers = r.buyers, version = r.version },
+            function() return cache.rows[item.key] == r and not withdrawnSince(item.key, r) end }
+    end
+    if #outgoing == 0 then return end
+    relayedTo[key], relayBundles[#relayBundles + 1] = tick + 1800, tick
+    -- The server saying they've logged off ends the rest of the bundle.
+    local offline = false
+    for _, packet in ipairs(outgoing) do
+        local still, went = packet[3], packet[4]
+        send(packet[1], packet[2], "WHISPER", asker, function()
+            return not offline and token == generation and Board.Sharing() and T.Reachable(asker) and still()
+        end, function(sent, why)
+            if why == "offline" then offline = true end
+            if sent and went then went() end
+        end, 60)
+    end
+end
 
 -- At most five randomized replies per minute, one per asker. Replies go to
 -- the requester alone and include only this sharing character's own counters.
@@ -582,15 +814,18 @@ T.On("B", function(_, sender)
     C_Timer.After(math.random(2, 6), function()
         if token ~= generation or not Board.Sharing() then return end
         local row = rowForPlayer()
+        -- Relays follow only once the answer itself went out (so not to someone
+        -- the server says has logged off).
         send("R", row, "WHISPER", sender, function()
             return token == generation and Board.Sharing() and T.Reachable(sender) and row.week == weekAt(now())
-        end, nil, 30)
+        end, function(sent) if sent then relay(sender, token) end end, 30)
     end)
 end)
 
 function Board.Request()
     if not cache or not T.Available() or GetTime() < nextRequest then return end
     nextRequest = GetTime() + 60
+    askedAt, relayCounts = GetTime(), {}
     local expires = nextRequest
     distribute("B", {}, function() return GetTime() < expires and T.Available() end)
 end
@@ -661,10 +896,20 @@ function Board.ChannelReady()
     end)
 end
 
+-- Hiding a mage also drops every row they passed on, and ignores their relays.
 function Board.Hide(name)
     local key = T.Key(name)
-    if cache and key and cache.rows[key] then
-        cache.hidden[key], cache.rows[key] = true, nil
+    if cache and key and (cache.rows[key] or cache.relayed[key]) then
+        cache.hidden[key], cache.rows[key], cache.relayed[key] = true, nil, nil
+        for k, row in pairs(cache.relayed) do
+            if row.viaKey == key then cache.relayed[k] = nil end
+        end
+        for k, gone in pairs(cache.passed) do
+            if gone.viaKey == key then cache.passed[k] = nil end
+        end
+        for _, row in pairs(cache.rows) do
+            if row.withdrawn and row.withdrawn.viaKey == key then row.withdrawn = nil end
+        end
     end
 end
 
@@ -674,12 +919,24 @@ function Board.Rows(field, ascending, period)
     local stamp = now()
     local week = weekAt(stamp)
     prune(stamp)
-    for _, saved in pairs(cache.rows) do
-        if not ns.Shop.IsBlocked(saved.name) then
-            local row = { name = saved.name, seen = saved.seen, level = saved.level, version = saved.version,
-                reset = saved.reset, lifeCopper = saved.lifeCopper, lifeTips = saved.lifeTips, buyers = saved.buyers,
-                weekCopper = saved.week == week and saved.weekCopper or 0, weekTips = saved.week == week and saved.weekTips or 0 }
-            list[#list + 1] = row
+    -- A row passed on is newer than the one heard first-hand (or there's none),
+    -- unless we've since blocked whoever passed it on.
+    local function passedOn(key)
+        local saved = cache.relayed[key]
+        return saved and not ns.Shop.IsBlocked(saved.via) and saved or nil
+    end
+    for _, from in ipairs({ cache.rows, cache.relayed }) do
+        for key, saved in pairs(from) do
+            local show
+            if from == cache.relayed then show = passedOn(key) ~= nil
+            else show = not passedOn(key) and not withdrawnSince(key, saved) end
+            if show and not ns.Shop.IsBlocked(saved.name) then
+                local row = { name = saved.name, seen = saved.seen, level = saved.level, version = saved.version,
+                    reset = saved.reset, lifeCopper = saved.lifeCopper, lifeTips = saved.lifeTips, buyers = saved.buyers,
+                    weekCopper = saved.week == week and saved.weekCopper or 0, weekTips = saved.week == week and saved.weekTips or 0,
+                    via = saved.via }
+                list[#list + 1] = row
+            end
         end
     end
     if Board.Sharing() then

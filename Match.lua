@@ -361,7 +361,28 @@ local placeEnding = set { "village", "camp", "hill", "hills", "valley", "harbor"
 
 -- Look ahead only through contiguous words. Keep the longest registered
 -- name, so "Grom'gol Base Camp" and "The Barrens" retain their identity.
-local function originAfter(rest, from)
+-- "from ogrimar", "@ Undercty": a close misspelling of a portal city right
+-- after an explicit from, frm or @ is that city (2.2.0, ideas from Khromium).
+-- Stricter than straight after a portal word: only full names of seven
+-- letters or more (never nicknames like "swind", which "swing" is one letter
+-- from), same first letter, one letter out (never two: "standard" is not
+-- Stonard), and never an asking or everyday word. Checked against a dictionary.
+local function nearOrigin(word)
+    word = word:lower()
+    if #word < 5 or not word:match("^%a+$") or KNOWN[word] or GENERIC[word] then return nil end
+    -- one letter out only, even for long words ("standard" is not Stonard)
+    for _, name in ipairs(SPELLINGS) do
+        if #name >= 7 and name:byte() == word:byte() and distance(word, name, 1) <= 1 then
+            -- and never far from the city's own name: one letter from a
+            -- misspelt alias ("orginar" from "orgimar") isn't enough
+            local key = CITY_OF[name]
+            local real = key:lower():gsub("[%s']", "")
+            if distance(word, real, 2) <= 2 then return key end
+        end
+    end
+end
+
+local function originAfter(rest, from, fuzzy)
     local phrase, known, proper = "", nil, true
     local inferred
     rest = rest:gsub("^%s*[:%[(]%s*", " ")
@@ -371,6 +392,7 @@ local function originAfter(rest, from)
         phrase = n == 1 and raw or phrase .. " " .. raw
         local name = normalize(phrase)
         known = knownOrigin(name) or knownOrigin((name:gsub("^the ", ""))) or known
+            or (fuzzy and n == 1 and nearOrigin(raw))
         local word = raw:lower()
         local connector = n > 1 and (word == "of" or word == "the")
         proper = proper and (connector or not (KNOWN[word] or GENERIC[word] or COURTESY[word] or NOT_A_CITY[word]
@@ -396,7 +418,7 @@ local function explicitOrigin(message)
         if explicitMarker[marker] then
             -- A mage's location can occur before the passenger's own "from" clause.
             local from = marker == "from" or marker == "frm"
-            local origin = originAfter(plain:sub(pos), from)
+            local origin = originAfter(plain:sub(pos), from, from or marker == "@")
             if from and origin then return origin end
             fallback = fallback or origin
         end
@@ -785,6 +807,10 @@ local NUMBER_WORD = { a = 1, an = 1, one = 1, two = 2, three = 3, four = 4, five
 local PRICE_UNIT = set { "s", "g", "c", "sil", "silver", "gold", "copper", "gp" }
 local LEVEL_WORD = set { "lvl", "level", "lv", "lev" }
 local ITEM_LEVEL = set { 15, 25, 35, 45, 55, 65 } -- conjured food and water's item levels: "water 55"
+-- a bare number right before the item that reads as its level ("WTB 55 WATER",
+-- "wtb 55 mage water"): only the top two item levels, which no one counts in
+local LEVEL_BEFORE = set { 45, 55 }
+local LEVEL_FILLER = set { "mage", "conjured" } -- words that may sit between that number and the item
 local ORDER_MAX = 6 -- stacks in one trade window
 local ITEM_HINT = { "water", "drink", "food", "bread", "muffin", "rye", "pumpernickel", "sourdough", "roll" }
 
@@ -928,20 +954,56 @@ function Match.ParseOrder(message, loose)
         local n = tonumber(word)
         if n and LEVEL_WORD[words[j - 1]] then
             taken[j] = true
-            if not level and n >= 1 and n <= 80 then
-                level = n
+            if n >= 1 and n <= 80 then
+                level = level or n
+                for _, mention in ipairs(mentions) do -- "lvl 45 food and lvl 55 water": the item after it
+                    if mention.first > j then
+                        mention.level = mention.level or n
+                        break
+                    end
+                end
             end
         elseif n and PRICE_UNIT[words[j + 1]] then
             taken[j] = true
         end
     end
-    -- nor is an item level right after the item: "water 55" is Conjured Crystal
-    -- Water, not 55 of them ("water 55 stacks", "water x 55" and "55 water" are counts)
-    for _, mention in ipairs(mentions) do
-        local j = mention.last + 1
-        if ITEM_LEVEL[tonumber(words[j])] and not taken[j] and not STACK_WORD[words[j + 1]] then
-            taken[j], level = true, level or tonumber(words[j])
+    -- nor is an item level next to the item: "water 55" is Conjured Crystal
+    -- Water, not 55 of them ("water 55 stacks" and "water x 55" are counts), and
+    -- so is a bare 45 or 55 right before it ("wtb 55 mage water", "wtb 2x 55
+    -- water"; "55 stacks of water" and "x 55 water" are counts). A number between
+    -- two items goes the way the line reads: "water 55 food 45" after each,
+    -- "55 water, 45 food" before each.
+    local function after()
+        for _, mention in ipairs(mentions) do
+            local j = mention.last + 1
+            if ITEM_LEVEL[tonumber(words[j])] and not taken[j] and not STACK_WORD[words[j + 1]] then
+                taken[j], level, mention.level = true, level or tonumber(words[j]), mention.level or tonumber(words[j])
+            end
         end
+    end
+    local function before(mention)
+        local j = mention.first - 1
+        while LEVEL_FILLER[words[j]] do
+            j = j - 1
+        end
+        -- "x 55" counts, but "2x 55" is 2 stacks of 55
+        local counted = words[j - 1] == "x" and not (tonumber(words[j - 2]) and not taken[j - 2])
+        if LEVEL_BEFORE[tonumber(words[j])] and not taken[j] and not counted then
+            return j
+        end
+    end
+    local prefix = before(mentions[1]) ~= nil
+    if not prefix then
+        after()
+    end
+    for _, mention in ipairs(mentions) do
+        local j = before(mention)
+        if j then
+            taken[j], level, mention.level = true, level or tonumber(words[j]), mention.level or tonumber(words[j])
+        end
+    end
+    if prefix then
+        after()
     end
 
     -- how many: "water x2" or "water 2 stacks" right after it, else a number
@@ -999,11 +1061,22 @@ function Match.ParseOrder(message, loose)
         end
     end
 
-    local order = { level = level }
+    local order, own = { level = level }, {}
     for _, mention in ipairs(mentions) do
         order[mention.kind] = math.max(order[mention.kind] or 0, mention.n or 1)
+        own[mention.kind] = own[mention.kind] or mention.level
+    end
+    -- "wtb 45 food and 55 water": a level for each kind; "water and food 55" shares one
+    if own.water and own.food and own.water ~= own.food then
+        order.levels = own
     end
     return Match.FinishOrder(order)
+end
+
+-- The level an order asks for one kind at, or nil: its own ("45 food and 55
+-- water") or the order's shared one.
+function Match.OrderLevel(order, kind)
+    return order and (order.levels and order.levels[kind] or order.level)
 end
 
 -- Caps an order's water and food at the six trade slots between them (both
@@ -1018,6 +1091,10 @@ function Match.FinishOrder(order)
         end
     end
     order.water, order.food = water > 0 and water or nil, food > 0 and food or nil
+    if order.levels and not (order.water and order.food) then -- one kind left: its own level is the order's
+        order.level = order.levels[order.water and "water" or "food"] or order.level
+        order.levels = nil
+    end
     order.kind = order.water and order.food and "both" or order.water and "water" or "food"
     order.stacks = water + food
     return order

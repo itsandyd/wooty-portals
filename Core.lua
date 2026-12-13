@@ -2,11 +2,39 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.1.2"
+ns.VERSION = "2.2.0"
+-- Wooty's own icon (original art, design/export-logo.cjs): the .toc, minimap button and title bar
+ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.2.0",
+        { mage = {
+            text = "The leaderboard now fills in mages you haven't been online with. When someone asks for the board, sharing mages pass on a few of the latest rows they saw themselves in the last week. Your own row can be passed on the same way, only to Wooty players on your realm and faction; nothing new about you is shared. Grey rows came from another player: hover to see who passed them on, or right-click to hide that mage. Turning off Share my numbers in Settings › Stats also asks others to drop your row.",
+            button = "Sharing settings", open = function() ns.Options.Toggle("stats") end,
+          },
+          customer = "The leaderboard now shows mages who were online while you weren't. Sharing mages pass on the latest rows they saw in the last week. Grey rows came from another player: hover to see who passed them on, or right-click to hide that mage." },
+        { mage = "Wooty no longer invites food and water buyers who ask for a level you can't make yet; it shows a note instead." },
+        "Wooty has its own icon: a W stepping out of a portal. You'll see it on the minimap button, in the game's add-on list and on Wooty's windows.",
+        { mage = "Ideas from Khromium: every change below started as an idea from Khromium, a Wooty mage. Thank you!",
+          customer = "Ideas from Khromium: mages using Wooty now understand more city spellings, like \"ogr\" for Orgrimmar and \"from ogrimar\", so they skip fewer people by mistake. Thank you, Khromium!" },
+        { mage = "Wooty reads \"ogr\" as Orgrimmar and a misspelt city after from, frm or @ (\"portal from ogrimar\") as where they are. People in another city are skipped, and people standing in yours are no longer skipped by mistake. Nothing to set up." },
+        { mage = {
+            text = "New: \"where?\" rows. In Settings › Targeting › Who to skip, tick Trade, LFG, World and WootyPortals: skip requests that don't say where they are, then tick Instead of skipping them, hold them on the bar. Those requests wait on the bar with a /who button. Nothing is sent to them. Click /who: if they're in your town they're invited as usual, otherwise the row goes. With no answer they're skipped as before. Rows go after 90 seconds.",
+            button = "Who to skip", open = function() ns.Options.Toggle("targeting") end,
+        } },
+        { mage = {
+            text = "The customer list on the bar has headings: Player, Going to, Status. To see it with sample customers while your shop is closed, type /wooty demo or click Show sample customers in Settings › General. Nothing is sent, invited or traded. Click Clear demo or any x to clear it. Settings › General also has a Background opacity slider beside Bar size.",
+            button = "General settings", open = function() ns.Options.Toggle("general") end,
+        } },
+        { mage = {
+            text = "Short city names: in Settings › Messages › Portal announcement, tick Short city names to use ORG, UC, TB, SW, IF and DARN in your portal yells and the channel advert. Whispers and party chat keep the full names.",
+            button = "Messages settings", open = function() ns.Options.Toggle("messages") end,
+        } },
+        { mage = "If your game client has the newer right-click menus, right-click a name in chat and choose Where are they? (/who). Otherwise this entry doesn't appear." },
+    },
     {
         version = "2.1.2",
         "No more \"No player named ... is currently playing\" lines in your chat from Wooty. It no longer whispers leaderboard data to players it already reaches through WootyNet, and the game's note about a player who just logged off is hidden when Wooty sent the whisper.",
@@ -159,6 +187,7 @@ ns.open = false -- the shop always starts closed
 ns.tickets = {} -- active customers, keyed by their row name (qualified when needed)
 ns.queue = {} -- the waiting list while the party is full: ticket-shaped entries, in order
 ns.orders = {} -- food and water orders from people who aren't customers, by name: ticket-shaped, orderOnly = true
+ns.held = {} -- "where?" rows (2.2.0): requests that didn't say where they are, by name: ticket-shaped, whereOnly = true
 
 ---------------------------------------------------------------------------
 -- Cities
@@ -173,7 +202,7 @@ ns.orders = {} -- food and water orders from people who aren't customers, by nam
 --          name in the spellbook, and offered only once the character knows it.
 ns.CITIES = {
     { key = "Orgrimmar", faction = "Horde", spellID = 11417, zones = { "Orgrimmar" },
-      aliases = { "orgrimmar", "org", "orgri", "orgim", "orgrimar", "ogrimmar", "orgr", "orig", "ogri", "orgimar" }, weak = { "og" } },
+      aliases = { "orgrimmar", "org", "orgri", "orgim", "orgrimar", "ogrimmar", "orgr", "orig", "ogri", "orgimar", "ogr" }, weak = { "og" } },
     { key = "Thunder Bluff", faction = "Horde", spellID = 11420, zones = { "Thunder Bluff" },
       aliases = { "thunder bluff", "thunderbluff", "tb" }, weak = { "thunder", "bluff" } },
     { key = "Undercity", faction = "Horde", spellID = 11418, zones = { "Undercity" },
@@ -212,6 +241,18 @@ ns.PLACES = {
 -- so "bb" as a goodbye or a name in a longer line is ignored.
 ns.PLACE_SHORT = { bb = "booty bay", ws = "winterspring" }
 
+-- Short city names for the advert and the portal announcements, when ticked
+-- (2.2.0, idea from Khromium). Whispers and party lines keep the full name.
+ns.SHORT_CITY = {
+    Orgrimmar = "ORG", Undercity = "UC", ["Thunder Bluff"] = "TB", Silvermoon = "SMC", Stonard = "STONARD",
+    Stormwind = "SW", Ironforge = "IF", Darnassus = "DARN", Exodar = "EXO", Theramore = "THERA",
+    Dalaran = "DALA", Shattrath = "SHATT",
+}
+
+function ns.CityName(key, short)
+    return short and ns.db and ns.db.shortCityNames and ns.SHORT_CITY[key] or key
+end
+
 ns.CityByKey = {}
 for _, city in ipairs(ns.CITIES) do
     ns.CityByKey[city.key] = city
@@ -228,6 +269,7 @@ local DEFAULTS = {
     skipOtherOrigin = true, -- "portal from Thunder Bluff" while I'm in Orgrimmar
     skipMyCityDestination = true, -- wants a portal TO the city I'm standing in
     skipUnknownOrigin = false, -- Trade/LFG/World requests that don't say where they are
+    whereRows = false, -- with skipUnknownOrigin: hold them on the bar as "where?" with a /who button (2.2.0)
     requireDestination = false,
     strictPublic = true, -- public chat needs "portal" plus a buy word or a destination
     destinationOnly = true, -- whispers and /say: a city name alone is enough
@@ -269,6 +311,8 @@ local DEFAULTS = {
     afkThreshold = 4,
     locked = false,
     scale = 1,
+    shortCityNames = false, -- ORG, UC, TB... in the advert and the portal announcements (2.2.0)
+    barAlpha = 0.92, -- the bar's background opacity, 0.2 to 1; text and buttons stay solid (2.2.0)
     barShown = true,
     minimapButton = true, -- the button on the minimap's edge (UI.MinimapButton)
     minimapAngle = 215, -- where it sits on the edge, in degrees: 0 right, 90 top
@@ -750,13 +794,14 @@ end
 
 -- Where a customer should walk to: the city, or "Kargath, Badlands" out in the
 -- world, plus the spot note saved for this place ("on top of the bank").
-function ns.Where()
+function ns.Where(short)
     local place = ns.MyCity()
     local key = place or ns.MyZone()
     if not place then
         local subZone = GetSubZoneText and GetSubZoneText() or ""
         place = (subZone ~= "" and subZone ~= key) and (subZone .. ", " .. key) or key
     end
+    if place == key and ns.MyCity() then place = ns.CityName(key, short) end
     local spot = ns.db.spots and ns.db.spots[key]
     if spot and spot ~= "" then
         place = place .. ", " .. spot
@@ -771,11 +816,13 @@ function ns.SetSpot(text)
 end
 
 -- Fills %destination%, %location%, %subzone%, %name%, %tip%, %stock% and %price%.
+-- values.short: the advert or a portal announcement, where the cities may be
+-- short (ns.CityName)
 function ns.Format(text, values)
     values = values or {}
     local fill = {
-        destination = values.destination or "your destination",
-        location = ns.Where(),
+        destination = values.destination and ns.CityName(values.destination, values.short) or "your destination",
+        location = ns.Where(values.short),
         subzone = (GetSubZoneText and GetSubZoneText()) or "",
         name = values.name or "",
         tip = values.tip or "",

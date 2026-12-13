@@ -91,7 +91,9 @@ local function rowName(address, preferred)
     if existing then return existing.name end
     if needsRealmSuffix(address) then return address end
     local name = preferred or shortName(address)
-    if ns.tickets[name] or ns.orders[name] or Shop.Queued(name) then
+    local held = ns.held[name] -- a where? row for a namesake on another realm
+    if ns.tickets[name] or ns.orders[name] or Shop.Queued(name)
+        or (held and peerKey(held.fullName or held.name) ~= peerKey(address)) then
         return ns.Transport.Identity(address) or address
     end
     return name
@@ -105,6 +107,7 @@ local function actionName(address)
 end
 
 function Shop.ActionName(entry)
+    if entry.demo then return nil end -- a sample row (/wooty demo) names nobody
     return actionName(entry.fullName or entry.name)
 end
 
@@ -135,6 +138,7 @@ function Shop.SetOpen(open)
         ns.shiftNote = nil
     end
     ns.open = open
+    if open and ns.UI and ns.UI.Demo then ns.UI.Demo(false, true) end -- real customers from now on
     if open then
         ns.afkCount = 0
         adFrom = GetTime() -- a repeat advert is never due the moment the shop opens
@@ -157,6 +161,7 @@ function Shop.SetOpen(open)
             for index = #ns.queue, 1, -1 do ns.queue[index] = nil end
             for name in pairs(ns.orders) do ns.orders[name] = nil end
         end
+        Shop.ClearHeld() -- where? rows go, counted as skipped
         ns.recentAsk, ns.invitedBy = {}, nil
         ns.whoLevels = {}
         if not ns.onCall then ns.Print("The portal shop is |cffff4040closed|r.") end
@@ -183,6 +188,10 @@ function Shop.NewTicket(name, fields)
         ticket[key] = value
     end
     ns.tickets[name] = ticket
+    local held = Shop.HeldFor(ticket.fullName or name)
+    if held then
+        Shop.SettleHeld(held) -- invited another way: their where? row goes
+    end
     -- however they got it, they're no longer waiting, and a food or water order they made comes along
     local waiting, row = Shop.Unqueue(name), ns.orders[name]
     ns.orders[name] = nil
@@ -401,12 +410,19 @@ local notMine = {}
 -- a hand-invite customer again while they're still in the party. Someone on
 -- the waiting list is just taken off it, and a food and water order row dropped.
 function Shop.Remove(ticket)
-    if ticket.queued then
+    if ticket.demo then -- the x on a sample row clears the demo
+        ns.UI.Demo(false)
+        return
+    elseif ticket.queued then
         Shop.Unqueue(ticket.name)
         return
     elseif ticket.orderOnly then
         ns.orders[ticket.name] = nil
         refreshUI()
+        return
+    end
+    if ticket.whereOnly then
+        Shop.SettleHeld(ticket) -- also forgets a /who still waiting for its answer
         return
     end
     if ticket.joined then
@@ -424,7 +440,7 @@ function Shop.Remove(ticket)
 end
 
 function Shop.SetDestination(ticket, key)
-    if ticket.call then return end -- this call is for the destination the buyer chose
+    if ticket.call or ticket.demo then return end -- this call is for the destination the buyer chose
     ticket.dest = key
     if key then ticket.portalRequested, ticket.forOrder = true, nil end
     refreshUI()
@@ -827,6 +843,10 @@ local function enqueue(from)
                     order = ns.orders[from.name] and ns.orders[from.name].order } -- their order row comes along
     if entry.order then ns.orders[from.name].movedTo = entry end
     ns.orders[from.name] = nil
+    local held = Shop.HeldFor(from.fullName or from.name)
+    if held then
+        Shop.SettleHeld(held) -- on the waiting list another way: their where? row goes, and its /who
+    end
     ns.queue[#ns.queue + 1] = entry
     refreshUI()
     return entry
@@ -1202,15 +1222,25 @@ function mergeOrder(old, new) -- declared at the top, for NewTicket
     if not (old and new) then
         return new or old
     end
-    local out = { level = new.level or old.level, told = old.told or new.told }
+    local out, own = { level = new.level or old.level, told = old.told or new.told }, {}
     for _, kind in ipairs(ORDER_KINDS) do
         out[kind] = new[kind] or old[kind]
+        -- each kind keeps the level it was last asked for at: "55 water", then "45 food too"
+        own[kind] = new[kind] and ns.Match.OrderLevel(new, kind) or ns.Match.OrderLevel(old, kind) or out.level
+    end
+    if out.water and out.food and own.water and own.food and own.water ~= own.food then
+        out.levels = { water = own.water, food = own.food }
     end
     return ns.Match.FinishOrder(out)
 end
 
 local function sameOrder(a, b)
-    return a and b and a.water == b.water and a.food == b.food and a.level == b.level or a == b
+    if a == b then return true end
+    if not (a and b and a.water == b.water and a.food == b.food) then return false end
+    for _, kind in ipairs(ORDER_KINDS) do
+        if ns.Match.OrderLevel(a, kind) ~= ns.Match.OrderLevel(b, kind) then return false end
+    end
+    return true
 end
 
 local function targetIs(address)
@@ -1235,10 +1265,10 @@ local function shownLevel(name)
     return knownLevel(unit and UnitLevel and UnitLevel(unit))
 end
 
--- A buyer can request a lower rank than the character could use.
-local function orderCap(entry)
+-- A buyer can request a lower rank than the character could use, per kind.
+local function orderCap(entry, kind)
     local level = shownLevel(entry.fullName or entry.name)
-    local requested = entry.order and entry.order.level
+    local requested = ns.Match.OrderLevel(entry.order, kind)
     if level and requested then return math.min(level, requested) end
     return level or requested
 end
@@ -1257,6 +1287,7 @@ function Shop.LevelOf(name)
 end
 
 -- /who results the player asked for: levels for the mage rule (Match.MageVerdict)
+-- and the answer to a where? row's /who
 function Shop.OnWhoList()
     local list = C_FriendList
     if not (ns.open and list and list.GetNumWhoResults and list.GetWhoInfo) then
@@ -1273,6 +1304,7 @@ function Shop.OnWhoList()
             ns.whoLevels[shortName(name)] = knownLevel(info.level)
         end
     end
+    if ns.ReadWhere then ns.ReadWhere() end -- a where? row's answer, with the levels already in
 end
 
 -- Bag slots with a full stack of this kind that's ticked to sell and that
@@ -1313,9 +1345,10 @@ end
 -- What filling the order would give from the bags right now, per kind asked
 -- for: { kind, want, cap, got, items = { { name, level, price, n } } }.
 local function orderPlan(entry)
-    local cap, plan = orderCap(entry), {}
+    local plan = {}
     for _, kind in ipairs(ORDER_KINDS) do
         local want = entry.order and entry.order[kind]
+        local cap = want and orderCap(entry, kind)
         if want then
             local part = { kind = kind, want = want, cap = cap, got = 0, items = {} }
             local byID = {}
@@ -1405,7 +1438,7 @@ end
 
 -- Someone who isn't a customer orders: a row of its own, the alert, and
 -- nobody invited. At most ORDERS_MAX rows.
-local function orderRow(name, sender, class, src, text, order)
+local function orderRow(name, sender, class, src, text, order, quiet) -- quiet: the line already played its alert
     local entry = ns.orders[name]
     if not entry then
         local count = 0
@@ -1418,7 +1451,7 @@ local function orderRow(name, sender, class, src, text, order)
         entry = { name = name, fullName = sender, class = class, src = src, message = text, created = time(), paid = 0,
                   joined = false, orderOnly = true }
         ns.orders[name] = entry
-        ns.PlayAlert()
+        if not quiet then ns.PlayAlert() end
         ns.Stats.Activity(name, src, text, "food and water order")
     elseif src == "WHISPER" then
         entry.src = src -- asked in public, then whispered: kept as long as a whisper
@@ -1444,6 +1477,284 @@ function Shop.ExpireOrders()
     end
     if changed then
         refreshUI()
+    end
+end
+
+---------------------------------------------------------------------------
+-- "Where?" rows (2.2.0, ideas from Khromium). With "skip requests that don't
+-- say where they are" and its hold option on, such a request from Trade, LFG,
+-- World or WootyPortals waits on the bar instead of being skipped. Nothing is
+-- sent to them. Its /who button runs the game's /who from the click (the game
+-- needs a click for it); the answer decides: in your town, the request goes
+-- through the usual invite rules; somewhere else, the row goes; no answer,
+-- skipped as before. Rows go after WHERE_FOR seconds.
+---------------------------------------------------------------------------
+local holdWhere -- below: a request held as a where? row
+local whereHere = {} -- [row name] = true while a request the /who placed here is read again
+do
+    local WHERE_FOR, WHERE_MAX = 90, 6
+    local WHO_WAIT, WHO_GAP = 6, 5 -- seconds to wait for an answer; between two /who clicks
+    local whoAsk -- the /who a row's button sent: { entry, deadline }
+    local lastWho = -math.huge
+
+    -- Every held request is counted once, when its row goes: invited (counted
+    -- by the request read again), somewhere else, or skipped as before.
+    local function dropHeld(entry, code, line)
+        if ns.held[entry.name] ~= entry then return end
+        ns.held[entry.name] = nil
+        -- a /who still out for this row stays reserved until its deadline, so
+        -- its late answer can't settle a newer row for the same player
+        if whoAsk and whoAsk.entry == entry then whoAsk.cancelled = true end
+        if code then
+            ns.Stats.Request({ src = entry.src, d = entry.dest, r = code, n = entry.name, c = entry.class })
+        end
+        if line then ns.Print(line) end
+        refreshUI()
+    end
+
+    -- A row that goes without a /who answer (the x, a hand invite, the shop
+    -- closing): counted as skipped, as without the option.
+    -- Their where? row, by the full name: a namesake from another realm may
+    -- hold the short name's row, or have left it free.
+    function Shop.HeldFor(address)
+        local key = peerKey(address)
+        for _, entry in pairs(ns.held) do
+            if peerKey(entry.fullName or entry.name) == key then return entry end
+        end
+    end
+
+    function Shop.SettleHeld(entry)
+        if entry then dropHeld(entry, "unknown_origin") end
+    end
+
+    function Shop.ClearHeld()
+        for _, entry in pairs(ns.held) do dropHeld(entry, "unknown_origin") end
+    end
+
+    -- Nil when the rows are full: the request is then skipped as usual.
+    function holdWhere(name, sender, class, src, text, dest, args)
+        local entry = ns.held[name]
+        if entry and peerKey(entry.fullName or entry.name) ~= peerKey(sender) then
+            return nil -- a namesake from another realm: skipped as usual, never shares the row
+        end
+        if not entry then
+            local count = 0
+            for _ in pairs(ns.held) do count = count + 1 end
+            if count >= WHERE_MAX then return nil end
+            entry = { name = name, fullName = sender, class = class, src = src, paid = 0, joined = false,
+                      whereOnly = true }
+            ns.held[name] = entry
+            ns.PlayAlert()
+            ns.Stats.Activity(name, src, text, "held: didn't say where they are (where? row)")
+        end
+        entry.message, entry.dest, entry.args, entry.created = text, dest or entry.dest, args, time()
+        refreshUI()
+        return entry
+    end
+
+    -- Every second: rows nobody resolved go quietly, and a /who with no answer
+    -- falls back to the skip.
+    function Shop.ExpireWhere()
+        local now = time()
+        for _, entry in pairs(ns.held) do
+            if now - entry.created > WHERE_FOR and not (whoAsk and whoAsk.entry == entry) then
+                dropHeld(entry, "unknown_origin")
+            end
+        end
+        if whoAsk and GetTime() >= whoAsk.deadline then
+            local entry, cancelled = whoAsk.entry, whoAsk.cancelled
+            whoAsk = nil
+            if cancelled then return end
+            dropHeld(entry, "unknown_origin", "No /who answer for " .. entry.name .. ", so they were skipped as before.")
+        end
+    end
+
+    function Shop.WhoPending(entry)
+        return whoAsk ~= nil and whoAsk.entry == entry and not whoAsk.cancelled
+    end
+
+    function Shop.WhoWait()
+        return math.max(0, math.ceil(WHO_GAP - (GetTime() - lastWho)))
+    end
+
+    -- Sends the /who. Only ever called from a click on a row's button (or the
+    -- chat menu's entry): the game refuses /who without one. Leaves the player's
+    -- own Who routing alone. Returns true when it went out.
+    function Shop.SendWhoFor(name)
+        local api = C_FriendList
+        if not (api and api.SendWho) or type(name) ~= "string" or name == "" then return false end
+        if Shop.WhoWait() > 0 then
+            ns.Print("Wait " .. Shop.WhoWait() .. "s before the next /who: the game limits how often it answers.")
+            return false
+        end
+        local filter = 'n-"' .. shortName(name) .. '"'
+        local origin = Enum and Enum.SocialWhoOrigin and Enum.SocialWhoOrigin.Chat
+        local ok
+        if origin then
+            ok = ns.Guarded("SendWho", api.SendWho, filter, origin)
+        else
+            ok = ns.Guarded("SendWho", api.SendWho, filter)
+        end
+        if ok then lastWho = GetTime() end
+        return ok and true or false
+    end
+
+    -- Two names are one player: the same realm-qualified name when both say a
+    -- realm, otherwise the same character name (Forever names have no realm).
+    local function samePlayer(a, b)
+        if type(a) ~= "string" or type(b) ~= "string" or ns.IsSecret(a, b) then return false end
+        return peerKey(a) == peerKey(b) -- a bare name is on the local realm (or Forever's no-realm names)
+    end
+
+    -- The chat menu's "Where are they? (/who)": their where? row's /who when
+    -- they have one, otherwise a plain /who whose answer the game shows.
+    function Shop.WhoFromMenu(name)
+        if type(name) ~= "string" or name == "" then return end
+        local found
+        for _, entry in pairs(ns.held) do
+            if samePlayer(entry.fullName or entry.name, name) then
+                if found then found = false break end -- two rows could be them: just the /who
+                found = entry
+            end
+        end
+        if found then
+            Shop.WhereWho(found)
+            return
+        end
+        if whoAsk then
+            ns.Print("Waiting for the last /who's answer first.")
+            return
+        end
+        Shop.SendWhoFor(name)
+    end
+
+    function Shop.WhereWho(entry)
+        if not (entry and entry.whereOnly and not entry.demo and ns.held[entry.name] == entry) or Shop.WhoPending(entry) then return end
+        if whoAsk or Shop.WhoWait() > 0 then -- the row stays; try again in a moment
+            ns.Print("Wait " .. math.max(Shop.WhoWait(), 1) .. "s before the next /who: the game limits how often it answers.")
+            return
+        end
+        if Shop.SendWhoFor(entry.fullName or entry.name) then
+            whoAsk = { entry = entry, deadline = GetTime() + WHO_WAIT }
+        else
+            dropHeld(entry, "unknown_origin", "The game didn't send the /who for " .. entry.name .. ", so they were skipped as before.")
+        end
+        refreshUI()
+    end
+
+    local function hereZone(zone)
+        if zone == ns.MyZone() then return true end
+        local city = ns.CityForZone(zone)
+        if city and city == ns.MyCity() then return true end
+        local town = ns.MageCalls and ns.MageCalls.PickupTown(true)
+        return town ~= nil and town ~= "" and zone == town
+    end
+
+    -- The /who answered for the asked row's player: in zone, at level. Only
+    -- while that row is still on the bar and the answer is still awaited.
+    local function whereAnswer(ask, zone, level)
+        local entry = ask.entry
+        if whoAsk ~= ask or ask.cancelled then return end -- a cancelled ask stays reserved until its deadline
+        whoAsk = nil
+        if ns.held[entry.name] ~= entry then return end
+        if GetTime() > ask.deadline then -- too late: as the timeout would have
+            dropHeld(entry, "unknown_origin", "No /who answer for " .. entry.name .. ", so they were skipped as before.")
+            return
+        end
+        -- their level now, for the mage rule when the request is read again
+        local known = knownLevel(level)
+        if known then ns.whoLevels[shortName(entry.fullName or entry.name)] = known end
+        if hereZone(zone) then
+            ns.held[entry.name] = nil
+            ns.Print(entry.name .. " is in " .. zone .. ".")
+            whereHere[entry.name] = true
+            local fine, problem = pcall(Shop.OnChat, unpack(entry.args, 1, entry.args.n))
+            local counted = whereHere[entry.name] == "counted"
+            whereHere[entry.name] = nil
+            if not counted then -- read again but stopped before counting (blocked since, say)
+                ns.Stats.Request({ src = entry.src, d = entry.dest, r = "unknown_origin", n = entry.name, c = entry.class })
+            end
+            refreshUI()
+            if not fine then error(problem, 0) end
+        else
+            dropHeld(entry, "origin", entry.name .. " is in " .. zone .. ", so they weren't invited.")
+        end
+    end
+
+    -- The answer in the Who list (WHO_LIST_UPDATE, or after the game's "N
+    -- players total" line). Two rows that could be them: no answer.
+    local function readWhoList()
+        local api, ask = C_FriendList, whoAsk
+        if not (ask and not ask.cancelled and api and api.GetNumWhoResults and api.GetWhoInfo) then return end
+        local ok, count = pcall(api.GetNumWhoResults)
+        if not ok or ns.IsSecret(count) or type(count) ~= "number" then return end
+        local match
+        for i = 1, math.min(count, 50) do
+            local fine, info = pcall(api.GetWhoInfo, i)
+            if fine and type(info) == "table" and not ns.IsSecret(info.fullName, info.area, info.level)
+                and samePlayer(info.fullName, ask.entry.fullName or ask.entry.name)
+                and type(info.area) == "string" and info.area ~= "" then
+                if match then return end -- ambiguous: wait for the deadline
+                match = info
+            end
+        end
+        if match then whereAnswer(ask, match.area, match.level) end
+    end
+    ns.ReadWhere = readWhoList
+
+    -- The game's "N players total" after a short /who answer in chat.
+    -- The game's own /who line format (WHO_LIST_FORMAT, WHO_LIST_GUILD_FORMAT;
+    -- localized, "|Hplayer:%s|h[%s]|h: Level %d %s %s - %s") as a pattern, with
+    -- each capture's argument number: %s, %d and %1$s style, %% literal.
+    local function linePattern(format)
+        if type(format) ~= "string" or ns.IsSecret(format) then return nil end
+        local order, n = {}, 0
+        local text = format:gsub("%%%%", "\3"):gsub("%%(%d*)%$?([sd])", function(position, kind)
+            n = n + 1
+            order[n] = { index = tonumber(position) or n, kind = kind }
+            return "\4" .. kind
+        end)
+        text = text:gsub("\3", "%%"):gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")
+        text = text:gsub("\4s", "(.-)"):gsub("\4d", "(%%d+)")
+        return "^" .. text .. "%s*$", order
+    end
+
+    -- name, level, zone from one /who line, or nil
+    local function readLine(message)
+        for _, format in ipairs({ WHO_LIST_GUILD_FORMAT, WHO_LIST_FORMAT }) do
+            local fine, pattern, order = pcall(linePattern, format)
+            if fine and pattern then
+                local caps = { pcall(string.match, message, pattern) }
+                if caps[1] and caps[2] then
+                    local args, last, level = {}, 0, nil
+                    for i, slot in ipairs(order) do
+                        args[slot.index] = caps[i + 1]
+                        last = math.max(last, slot.index)
+                        if slot.kind == "d" and (not level or slot.index < level) then level = slot.index end
+                    end
+                    return args[1], tonumber(level and args[level]), args[last]
+                end
+            end
+        end
+        -- without the client's formats: the English shape
+        local who = message:match("^|Hplayer:([^:|]+)[^|]*|h%[[^%]]*%]|h%s*:")
+        if who then
+            return who, tonumber(message:match("|h%s*:%D*(%d+)")), message:match(" %- ([^|]-)%s*$")
+        end
+    end
+    Shop.WhoLine = readLine -- for the tests
+
+    -- A short /who answer comes as chat lines: "[Name]: Level 60 Orc Mage <Guild> - Orgrimmar".
+    -- Only those lines answer here: the Who list may still hold an older
+    -- search, so it's read only on WHO_LIST_UPDATE. Nothing else counts.
+    function Shop.WhereSystem(message)
+        local ask = whoAsk
+        if not ask or ask.cancelled or ns.IsSecret(message) or type(message) ~= "string" then return end
+        local who, level, zone = readLine(message)
+        if type(who) == "string" and type(zone) == "string" and zone ~= ""
+            and samePlayer(who, ask.entry.fullName or ask.entry.name) then
+            whereAnswer(ask, zone, level)
+        end
     end
 end
 
@@ -1512,6 +1823,86 @@ local function readOrder(text, src, isRequest, code, class, mage)
     return ns.Match.ParseOrder(text, (isRequest or src == "WHISPER" or src == "SAY") and not strict)
 end
 
+-- The best level of food or water up to `wanted` you can hand over: your best
+-- full stack to sell at or under it (what Fill would give), or the best rank you
+-- know at or under it. nil when the game can't say which ranks you know.
+local function bestLevel(kind, wanted)
+    local best = stacksFor(kind, wanted)[1]
+    best = best and best.level or 0
+    for _, row in ipairs(Shop.RANKS) do
+        if row[3] == kind and row[5] <= wanted then
+            local known = ns.SpellKnownByID(row[4])
+            if known == nil then
+                return nil
+            end
+            if known then
+                best = math.max(best, row[5])
+            end
+        end
+    end
+    return best
+end
+
+-- An order for a level you can't supply yet (level 55 water at 57 with rank 6):
+-- nil when you can supply every kind it asks for at that level, else the note.
+local function orderOutOfReach(name, order)
+    local wanted, can, best1, top, levels = {}, {}, nil, 0, {}
+    for _, kind in ipairs(ORDER_KINDS) do
+        local level = order[kind] and ns.Match.OrderLevel(order, kind)
+        local best = level and bestLevel(kind, level)
+        if best and best < level then
+            wanted[#wanted + 1] = "level " .. level .. " " .. kind
+            levels[#levels + 1] = level
+            best1, top = best1 or best, math.max(top, best)
+            can[#can + 1] = best > 0 and ("level " .. best .. " " .. kind) or ("no " .. kind)
+        end
+    end
+    if #wanted == 0 then
+        return nil
+    end
+    local reach = "you can make " .. table.concat(can, " and ") -- "level 45 water and level 45 food"
+    if top == 0 then
+        reach = "you can't make any yet"
+    elseif #can == 1 then -- "up to level 45"
+        reach = "you can make up to level " .. best1
+    end
+    if levels[2] == levels[1] then -- one level for both: "level 55 water and food"
+        wanted = { "level " .. levels[1] .. " " .. table.concat({ "water", "food" }, " and ") }
+    end
+    return string.format("%s wants %s; %s.", name, table.concat(wanted, " and "), reach)
+end
+
+-- /wooty test water [line]: what the food and water level check would do with
+-- a buyer's line ("WTB 55 WATER" by default). Reads your bags and known ranks
+-- only; nothing is sent, invited or added to the bar.
+function Shop.TestOrder(text)
+    text = (text and text ~= "") and text or "WTB 55 WATER"
+    local order = ns.Match.ParseOrder(text, true)
+    if not order then
+        ns.Print("Test: \"" .. text .. "\" isn't read as a food or water order.")
+        return
+    end
+    local parts = {}
+    for _, kind in ipairs(ORDER_KINDS) do
+        if order[kind] then
+            local level = ns.Match.OrderLevel(order, kind)
+            parts[#parts + 1] = order[kind] .. " stack" .. (order[kind] == 1 and "" or "s") .. " of "
+                .. (level and ("level " .. level .. " ") or "") .. kind
+        end
+    end
+    local note = orderOutOfReach("A buyer", order)
+    ns.Print("Test: \"" .. text .. "\" reads as " .. table.concat(parts, " and ") .. ".")
+    if note then
+        ns.Print("Test: " .. note .. " They'd get an order row on the bar and no invite.")
+    else
+        ns.Print("Test: the level check passes (no level asked, or you can make it), so it wouldn't stop an invite."
+            .. " Whether they're invited still depends on \"Invite food and water buyers\" and your other settings.")
+    end
+    ns.Print("Test only: nothing was sent, invited or added.")
+end
+
+local levelNotes = {} -- per buyer, the last out-of-reach note and when: each order is noted once
+
 -- Settings, "Invite food and water buyers": someone who orders food or water
 -- without asking for a portal is invited as a portal buyer would be, with the
 -- same skipped classes, cooldown and room (runes aside: water needs none). No
@@ -1525,6 +1916,17 @@ local function inviteForOrder(name, sender, class, src, text, order, mage)
     end
     local room, code = Shop.RoomFor(0)
     if not room and code ~= "norunes" then
+        return nil
+    end
+    -- the whole order their ticket would carry: one they already have a row for, and this
+    local pending = ns.orders[name]
+    local note = orderOutOfReach(name, mergeOrder(pending and pending.order, order))
+    if note then -- they'd join for nothing: the order row instead, and a note for you
+        local last = levelNotes[history]
+        if not (last and last.note == note and time() - last.at < ORDER_FOR.WHISPER) then
+            ns.Print(note)
+        end
+        levelNotes[history] = { note = note, at = time() }
         return nil
     end
     local ticket = invite({ name = name, fullName = sender, class = class, src = src, message = text })
@@ -1607,7 +2009,8 @@ local function landingWhisper(key, text)
         and words:find("happy to tip you a liminal scroll", 1, true) ~= nil
 end
 
-function Shop.OnChat(event, text, sender, _, channelName, _, _, zoneChannelID, _, baseName, _, _, guid)
+function Shop.OnChat(event, text, sender, ...)
+    local _, channelName, _, _, zoneChannelID, _, baseName, _, _, guid = ...
     local intake = shopIntake()
     if not intake and not ns.onCall then return end
     -- chat payloads are unreadable secret values during chat lockdown
@@ -1708,6 +2111,19 @@ function Shop.OnChat(event, text, sender, _, channelName, _, _, zoneChannelID, _
     local level = class == "MAGE" and Shop.LevelOf(sender) or nil
     local mage = ns.Match.MageVerdict(parsed, src, class, level)
     local allow, code, reason, isRequest = ns.Match.Decide(parsed, src, environment(name, text, class, level))
+    if code == "unknown_origin" and not member then
+        if whereHere[name] then
+            allow, code, reason = true, "invite", "invite" -- their /who put them here
+        elseif ns.db.whereRows and holdWhere(name, sender, class, src, text, parsed.dest,
+                { n = select("#", event, text, sender, ...), event, text, sender, ... }) then
+            -- held; with every row taken it's skipped as usual below. Food or water
+            -- in the same line is an order row, as when it's skipped: it joins
+            -- their ticket if the /who invites them, or stays on its own
+            local order = not Shop.IsBlocked(name) and readOrder(text, src, true, code, class, mage)
+            if order then orderRow(name, sender, class, src, text, order, true) end
+            return
+        end
+    end
     if not isRequest then
         if member then
             return -- the group's own talk ("the portal is up"), or a seller: nothing to do
@@ -1765,6 +2181,7 @@ function Shop.OnChat(event, text, sender, _, channelName, _, _, zoneChannelID, _
     end
     local request = { src = src, o = parsed.origin, d = parsed.dest, r = code, n = name, c = class }
     ns.Stats.Request(request)
+    if whereHere[name] then whereHere[name] = "counted" end -- a where? row's request, counted now
     local activity = ns.Stats.Activity(name, src, text, allow and (member and "added: already in your group" or "invited")
         or waiting and ("waiting list (" .. reason .. ")") or ("skipped: " .. reason))
     if waiting and behind then
@@ -1774,8 +2191,10 @@ function Shop.OnChat(event, text, sender, _, channelName, _, _, zoneChannelID, _
         end
     end
 
-    -- food or water in the same line as a portal request: the item word is enough
-    local order = readOrder(text, src, true, code, class, mage)
+    -- food or water in the same line as a portal request: the item word is enough.
+    -- Not when a where? row's request is read again: its order row was made when
+    -- it was held, and what's left of it now (filled or changed since) comes along
+    local order = not whereHere[name] and readOrder(text, src, true, code, class, mage)
     if member then -- on the bar now, or nothing at all: no invite, waiting list or order row
         if allow then
             notMine[key] = nil
@@ -2400,6 +2819,7 @@ local function onTick()
     if ns.MageCalls then ns.MageCalls.Tick() end
     Shop.DrainQueue() -- also drops anyone who has waited too long
     Shop.ExpireOrders() -- old food and water order rows; nothing else about orders runs from a timer
+    Shop.ExpireWhere() -- where? rows nobody resolved, and a /who with no answer
     if not next(ns.tickets) then
         return
     end
@@ -2465,7 +2885,7 @@ end
 -- Save even an unknown level at the last trade decision for this buyer.
 local function snapshotFillLevels(current)
     for _, stack in pairs(current.fills) do
-        stack.levelCap = orderCap(latestEntry(stack.entry))
+        stack.levelCap = orderCap(latestEntry(stack.entry), stack.kind)
     end
 end
 
@@ -2691,7 +3111,6 @@ end
 -- matching slot to this order, including a stack from an expired order.
 local function tradeHolds(entry, claim)
     local goods = tradeGoods(trade)
-    local cap = orderCap(entry)
     if claim then
         -- The buyer may have changed the quantity or level since the last Fill.
         for index, stack in pairs(trade.fills) do
@@ -2707,7 +3126,7 @@ local function tradeHolds(entry, claim)
             local good = goods[itemID or name]
             local kind = good and good.kind
             local wanted = entry.order[kind] or 0
-            if wanted > 0 and inTrade[kind] < wanted and meetsOrderLevel(good.itemID, cap) then
+            if wanted > 0 and inTrade[kind] < wanted and meetsOrderLevel(good.itemID, orderCap(entry, kind)) then
                 inTrade[kind] = inTrade[kind] + 1
                 if claim then trade.fills[index] = { entry = entry, kind = kind, itemID = good.itemID, present = true } end
             end
@@ -2729,12 +3148,12 @@ end
 -- the order is still missing from the trade, and how many trade slots are free.
 local function fillCount(entry)
     local inTrade, free = tradeHolds(entry)
-    local cap, n, missingAll = orderCap(entry), 0, 0
+    local n, missingAll = 0, 0
     for _, kind in ipairs(ORDER_KINDS) do
         local missing = (entry.order[kind] or 0) - inTrade[kind]
         if missing > 0 then
             missingAll = missingAll + missing
-            n = n + math.min(missing, #stacksFor(kind, cap))
+            n = n + math.min(missing, #stacksFor(kind, orderCap(entry, kind)))
         end
     end
     return math.min(n, #free), missingAll, #free
@@ -2790,9 +3209,10 @@ local function fillTrade(entry)
         return
     end
     local inTrade, free = tradeHolds(entry, true)
-    local cap, missingAll, full = orderCap(entry), 0, false
+    local missingAll, full = 0, false
     for _, kind in ipairs(ORDER_KINDS) do
         local missing = (entry.order[kind] or 0) - inTrade[kind]
+        local cap = orderCap(entry, kind)
         if missing > 0 then
             missingAll = missingAll + missing
             local stacks, put = stacksFor(kind, cap), 0
@@ -2836,7 +3256,7 @@ end
 -- Nothing else opens a trade or moves an item for an order: no timer, no
 -- event, TRADE_SHOW included.
 function Shop.FillOrder(entry)
-    if not (ns.db.orders and entry and entry.order) then
+    if not (ns.db.orders and entry and entry.order) or entry.demo then
         return
     end
     if tradeIsOpen() then
@@ -2882,7 +3302,7 @@ end
 -- your target), inside the click, once. Nothing else calls this: no timer,
 -- no event.
 function Shop.TradeWith(entry)
-    if not entry then
+    if not entry or entry.demo then
         return
     end
     if tradeIsOpen() then
@@ -2993,7 +3413,8 @@ function Shop.AnnounceText(city, reannounce)
     elseif left >= 3 then
         key = "announceLast"
     end
-    return ns.Format(ns.db.messages[key], { destination = city.key, seconds = math.max(5, math.floor(left / 5) * 5) })
+    return ns.Format(ns.db.messages[key], { destination = city.key, seconds = math.max(5, math.floor(left / 5) * 5),
+        short = true })
 end
 
 function Shop.Announce(city, force)
@@ -3026,10 +3447,10 @@ function Shop.AdText()
     local names = {}
     for _, city in ipairs(ns.myPortals or {}) do
         if ns.DestEnabled(city.key) and city.key ~= ns.MyCity() then
-            names[#names + 1] = city.key
+            names[#names + 1] = ns.CityName(city.key, true)
         end
     end
-    local text = ns.Format(ns.db.messages.ad, { portals = table.concat(names, ", ") })
+    local text = ns.Format(ns.db.messages.ad, { portals = table.concat(names, ", "), short = true })
     local stock = ns.db.adStock and Shop.StockText()
     if stock then
         local longer = text .. " " .. ns.Format(ns.db.messages.adStock, { stock = stock })
@@ -3982,6 +4403,7 @@ end
 
 local INVITE_FAILED = { ERR_DECLINE_GROUP_S = "declined", ERR_ALREADY_IN_GROUP_S = "busy" }
 function Shop.OnSystem(message)
+    Shop.WhereSystem(message)
     if not next(ns.tickets) or ns.IsSecret(message) or type(message) ~= "string" then
         return
     end
@@ -4276,6 +4698,16 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
     if ns.customerMode == nil then return end
     local command, rest = (input or ""):match("^(%S*)%s*(.-)$")
     command = command:lower()
+    local sub, line = rest:match("^(%S+)%s*(.-)$")
+    if command == "test" and sub and (sub:lower() == "water" or sub:lower() == "food") then
+        Shop.TestOrder(line)
+        return
+    end
+    if command == "debug" and rest:lower() == "menu" then
+        ns.UI.debugMenu = not ns.UI.debugMenu
+        ns.Print("Menu debug " .. (ns.UI.debugMenu and "on: right-click a name in chat and I'll print which menu opened." or "off."))
+        return
+    end
     if command == "debug" and rest:lower() == "board" then
         ns.Print(ns.Board.Debug())
         return
@@ -4325,6 +4757,8 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
         else
             ns.Print("/wooty oncall on | off")
         end
+    elseif command == "demo" then
+        ns.UI.Demo(not ns.UI.DemoOn())
     elseif command == "bar" then
         ns.UI.ToggleBar()
     elseif command == "show" then
@@ -4441,6 +4875,8 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
         print("  /wooty open | close - open or close the shop")
         print("  /wooty oncall on | off - offer rides or end your shift")
         print("  /wooty bar - show or hide the shop bar (also: right-click the gear)")
+        print("  /wooty demo - fill the bar with sample customers to see how it looks (again to clear)")
+    print("  /wooty test water [line] - what the food and water level check does with \"WTB 55 WATER\" or your line; nothing is sent")
         print("  /wooty show | hide | reset - the shop bar")
         print("  /wooty minimap - show or hide the minimap button")
         print("  /wooty stats - earnings report")

@@ -9,6 +9,7 @@ local HEADER = 26
 local PORTAL = 34
 local PORTAL_H = 54 -- square icon/countdown plus a separate waiting-count band
 local ROW = 22
+local HEAD_H = 16 -- the column headings over the customer list (2.2.0): Player / Going to / Status
 local SUPPLY_W, SUPPLY_H = 84, 18 -- the Food and Water buttons on the bar
 local FILL_W = 32 -- a row's food and water order button ("2 W+F"), left of the x
 local FLAT = "Interface\\Buttons\\WHITE8x8"
@@ -33,12 +34,27 @@ local reflowBar
 local layoutDirty, rowCount = true, 0
 local pendingTextLayout, pendingScale = false, false
 local pendingLayout = false
+-- true while /wooty demo is up: the portal buttons and the next-portal key
+-- neither cast nor announce (secure attributes change only out of combat)
+local portalsLocked = false
 local pendingShow = nil
 
 local function skin(frame, color)
     frame:SetBackdrop(BACKDROP)
     frame:SetBackdropColor(unpack(color))
     frame:SetBackdropBorderColor(unpack(COLOR.edge))
+end
+
+-- The bar's background transparency (2.2.0, idea from Khromium): the bar and
+-- the customer rows only; text, icons and buttons stay solid. Colours aren't
+-- restricted in combat, so this applies at once. At the default (0.92) every
+-- background looks as it did before.
+local function barAlpha()
+    local alpha = tonumber(ns.db and ns.db.barAlpha) or COLOR.bg[4]
+    return math.max(0.2, math.min(1, alpha))
+end
+local function rowAlpha()
+    return math.min(1, barAlpha() / COLOR.bg[4])
 end
 
 local function label(parent, font, justify)
@@ -207,6 +223,13 @@ end
 -- Only announce the city selected on that edge, even if the queue changes
 -- between a binding's press and release.
 local function afterPortalClick(button, mouseButton, down)
+    if portalsLocked then
+        if not down then
+            ns.Print(UI.DemoOn() and "Demo is on, so the portal buttons don't cast or yell. Click Clear demo to use them."
+                or "The demo is cleared; the portal buttons come back after combat.")
+        end
+        return
+    end
     local city = button.city
     if mouseButton == "RightButton" then
         if city and not down then ns.Shop.Announce(city, true) end
@@ -235,6 +258,7 @@ end
 local MARK_CLICK = "/click [group] WootyPortalsSelfMarker"
 local OPEN_MARK_CLICK = "/click [nocombat,group] WootyPortalsSelfMarker"
 local function configurePortal(button, city)
+    if portalsLocked then city = nil end -- the demo: the click does nothing
     local marker = ns.db.markSelf and MARK_CLICK
     local spell = city and (city.castName or city.spellName) -- the client's own name for the spell
     setAttribute(button, "type1", city and (marker and "macro" or "spell") or nil)
@@ -442,6 +466,10 @@ local function rowTip(tip, ticket)
         return false
     end
     tip:SetText(ticket.name, 1, 1, 1)
+    if ticket.demo then
+        tip:AddLine("A sample customer (/wooty demo). Nothing is sent, invited or traded. Click x or Clear demo to clear them.", 0.41, 0.80, 0.94, true)
+        return true
+    end
     if ticket.message then
         tip:AddLine("\"" .. ticket.message .. "\"", 0.8, 0.8, 0.8, true)
     end
@@ -450,6 +478,8 @@ local function rowTip(tip, ticket)
         tip:AddLine("On the waiting list: invited as soon as a spot opens", 0.7, 0.55, 1, true)
     elseif ticket.orderOnly then
         tip:AddLine("Food and water only: they weren't invited", 0.95, 0.95, 0.5, true)
+    elseif ticket.whereOnly then
+        tip:AddLine("Didn't say where they are, so they weren't invited. Click /who to check.", 1, 0.5, 0.25, true)
     end
     if ticket.order and ns.db.orders then
         tip:AddLine("Wants " .. ns.Shop.OrderText(ticket.order), 0.95, 0.95, 0.5)
@@ -470,8 +500,9 @@ end
 local function createRow(index)
     local row = CreateFrame("Frame", nil, ticketFrame, "BackdropTemplate")
     row:SetSize(WIDTH, ROW)
-    row:SetPoint("TOPLEFT", 0, -(index - 1) * (ROW + 1))
+    row:SetPoint("TOPLEFT", 0, -HEAD_H - (index - 1) * (ROW + 1))
     skin(row, COLOR.panel)
+    row:SetBackdropColor(COLOR.panel[1], COLOR.panel[2], COLOR.panel[3], rowAlpha())
     row:EnableMouse(true)
 
     local stripe = row:CreateTexture(nil, "ARTWORK")
@@ -492,7 +523,7 @@ local function createRow(index)
     dest.text = label(dest, "GameFontHighlightSmall")
     dest.text:SetAllPoints()
     dest:SetScript("OnClick", function()
-        if row.ticket and not row.ticket.orderOnly then
+        if row.ticket and not row.ticket.orderOnly and not row.ticket.whereOnly then
             ns.Shop.SetDestination(row.ticket, nextDestination(row.ticket.dest))
         end
     end)
@@ -524,7 +555,9 @@ local function createRow(index)
     remove.text:SetTextColor(0.9, 0.35, 0.35)
     remove:SetScript("OnClick", function()
         local ticket = row.ticket
-        if ticket then
+        if ticket and ticket.demo then
+            UI.Demo(false) -- a sample row: just clears the demo, never blocks anyone
+        elseif ticket then
             if IsShiftKeyDown and IsShiftKeyDown() then -- shift-click: block them, then the usual x
                 ns.Shop.Block(ticket.name, "blocked from the row")
             end
@@ -543,12 +576,21 @@ local function createRow(index)
     fill.text:SetAllPoints()
     fill.text:SetTextColor(COLOR.accent[1], COLOR.accent[2], COLOR.accent[3])
     fill:SetScript("OnClick", function()
-        if row.ticket then
+        if row.ticket and row.ticket.demo then
+            return -- a sample row: nothing to do
+        elseif row.ticket and row.ticket.whereOnly then
+            ns.Shop.WhereWho(row.ticket) -- the click itself sends the /who
+        elseif row.ticket then
             ns.Shop.FillOrder(row.ticket)
             retip(fill)
         end
     end)
     tooltip(fill, function(tip)
+        if row.ticket and row.ticket.whereOnly then
+            tip:SetText("Where are they? (/who)", 1, 1, 1)
+            tip:AddLine("Runs /who on them. In your town: invited as usual. Somewhere else: the row goes. No answer: skipped, as without this option.", 0.8, 0.8, 0.8, true)
+            return
+        end
         if not (row.ticket and row.ticket.order) then
             return
         end
@@ -566,7 +608,8 @@ local function createRow(index)
     tooltip(remove, function(tip)
         local ticket = row.ticket
         tip:SetText(ticket and ticket.queued and "Take them off the waiting list"
-            or ticket and ticket.orderOnly and "Drop their order" or "Remove from the party", 1, 1, 1)
+            or ticket and ticket.orderOnly and "Drop their order"
+            or ticket and ticket.whereOnly and "Drop this request" or "Remove from the party", 1, 1, 1)
         tip:AddLine("Shift-click: block them too, so they're never invited again", 0.8, 0.8, 0.8, true)
     end)
 
@@ -579,7 +622,9 @@ local function createRow(index)
 end
 
 local function ticketStatus(ticket)
-    if ticket.queued then
+    if ticket.whereOnly then
+        return not ticket.demo and ns.Shop.WhoPending(ticket) and "asking..." or "where?", 1, 0.5, 0.25
+    elseif ticket.queued then
         local _, place = ns.Shop.Queued(ticket.name)
         return "waiting " .. (place or "?"), 0.7, 0.55, 1
     elseif ticket.orderOnly then -- food and water, no portal
@@ -598,6 +643,20 @@ local function ticketStatus(ticket)
         return "here", 0.41, 0.80, 0.94
     end
     return "joined", 0.9, 0.9, 0.9
+end
+
+-- Demo mode (2.2.0, idea from Khromium): sample rows that only the bar
+-- reads. They are never in ns.tickets, the waiting list, orders or where?
+-- rows, so the shop's timer, invites, whispers, trades, stats and WootyNet
+-- never see them, and every action on a row ignores entry.demo
+-- (Shop.ActionName gives them no name, so the secure name buttons stay clear).
+local demoRows
+local function realRows()
+    return next(ns.tickets) or ns.queue[1] or next(ns.orders) or next(ns.held)
+end
+
+function UI.DemoOn()
+    return demoRows ~= nil
 end
 
 local function sortedTickets()
@@ -638,6 +697,22 @@ local function rowEntries()
         for _, entry in ipairs(orders) do
             list[#list + 1] = entry
         end
+    end
+    local held = {} -- where? rows (2.2.0), oldest first
+    for _, entry in pairs(ns.held) do
+        held[#held + 1] = entry
+    end
+    table.sort(held, function(a, b)
+        if a.created ~= b.created then
+            return a.created < b.created
+        end
+        return a.name < b.name
+    end)
+    for _, entry in ipairs(held) do
+        list[#list + 1] = entry
+    end
+    for _, entry in ipairs(demoRows or {}) do
+        list[#list + 1] = entry
     end
     return list
 end
@@ -939,10 +1014,10 @@ function applyNames()
                 button:SetSize(width, ROW)
                 button.layoutWidth, button.layoutHeight = width, ROW
             end
-            if button.anchor ~= anchor or button.rowHeight ~= ROW then
+            if button.anchor ~= anchor or button.rowHeight ~= ROW or button.headHeight ~= HEAD_H then
                 button:ClearAllPoints()
-                button:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 9, -2 - (index - 1) * (ROW + 1)) -- over row index
-                button.anchor, button.rowHeight = anchor, ROW
+                button:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 9, -2 - HEAD_H - (index - 1) * (ROW + 1)) -- over row index
+                button.anchor, button.rowHeight, button.headHeight = anchor, ROW, HEAD_H
             end
             if button:IsShown() ~= (name ~= nil) then button:SetShown(name ~= nil) end
         end
@@ -967,6 +1042,24 @@ local function rowTextHeight(row, c)
     local _, fill = measure("GameFontHighlightSmall")
     local _, remove = measure("GameFontNormal")
     return math.max(22, name + 8, dest + 8, status + 8, fill + 10, remove + 8)
+end
+
+-- The headings line up with the columns positionRow sets, in the list's top HEAD_H.
+local heads
+local function positionHeads(width, c)
+    if not heads then return end
+    heads:ClearAllPoints()
+    heads:SetPoint("TOPLEFT", 0, 0)
+    heads:SetSize(width, HEAD_H)
+    heads.name:ClearAllPoints()
+    heads.name:SetPoint("LEFT", 9, 0)
+    heads.name:SetWidth(c.name)
+    heads.dest:ClearAllPoints()
+    heads.dest:SetPoint("LEFT", 9 + c.name + 8, 0)
+    heads.dest:SetWidth(c.dest)
+    heads.status:ClearAllPoints()
+    heads.status:SetPoint("RIGHT", -(c.remove + 10 + c.fill + 8), 0)
+    heads.status:SetWidth(c.status)
 end
 
 local function positionRow(row, top, width, height, c)
@@ -1011,7 +1104,7 @@ local function layoutCombatRows()
     -- Secure names are siblings of the list. Keep occupied hitboxes aligned.
     -- New rows below them can grow independently while the bar is locked.
     local flexibleColumns
-    local top = 0
+    local top = HEAD_H
     for index = 1, rowCount do
         local row, hit = rows[index], nameButtons[index]
         local c, height = columns, ROW
@@ -1049,6 +1142,11 @@ reflowBar = function(force)
     local runeW, runeH = measure("GameFontNormalSmall", supply.runes:GetText())
     SUPPLY_H = math.max(foodH, waterH, runeH + 8)
     columns = minimumColumns()
+    local _, headFont = measure("GameFontDisableSmall")
+    HEAD_H = math.max(14, headFont + 4)
+    columns.name = math.max(columns.name, measure("GameFontDisableSmall", "Player"))
+    columns.dest = math.max(columns.dest, measure("GameFontDisableSmall", "Going to") + 8)
+    columns.status = math.max(columns.status, measure("GameFontDisableSmall", "Status"))
     for index = 1, rowCount do
         local row = rows[index]
         local name = measure("GameFontNormalSmall", row.name:GetText())
@@ -1110,10 +1208,11 @@ reflowBar = function(force)
     for index = 1, rowCount do
         ROW = math.max(ROW, rowTextHeight(rows[index], columns))
     end
+    positionHeads(WIDTH, columns)
     for index = 1, rowCount do
-        positionRow(rows[index], (index - 1) * (ROW + 1), WIDTH, ROW, columns)
+        positionRow(rows[index], HEAD_H + (index - 1) * (ROW + 1), WIDTH, ROW, columns)
     end
-    ticketFrame:SetSize(WIDTH, math.max(1, rowCount * (ROW + 1)))
+    ticketFrame:SetSize(WIDTH, HEAD_H + math.max(1, rowCount * (ROW + 1)))
     if menu then
         menu:SetScale(bar:GetScale())
         if menu:IsShown() then fillMenu() else menu:SetWidth(WIDTH) end
@@ -1397,13 +1496,17 @@ function UI.Refresh()
 
     -- how many joined customers want each portal, and when the first of them joined
     local waiting, first = {}, {}
+    if demoRows and (realRows() or ns.open or ns.onCall) then
+        demoRows = nil -- a real customer, the shop or a shift clears the samples
+        ns.Print("Demo cleared.")
+    end
     local tickets = rowEntries()
     if rowCount ~= #tickets then
         rowCount = #tickets
         layoutDirty = true
     end
     for _, ticket in ipairs(tickets) do
-        local key = ticket.dest
+        local key = not ticket.demo and ticket.dest -- sample rows never set the next portal
         if ticket.joined and not ticket.travelled and key then
             waiting[key] = (waiting[key] or 0) + 1
             first[key] = math.min(first[key] or math.huge, ticket.joinedAt or 0)
@@ -1418,6 +1521,10 @@ function UI.Refresh()
             and (first[key] < first[best] or first[key] == first[best] and key < best)) then
             nextWanted = key
         end
+    end
+    if (demoRows ~= nil) ~= portalsLocked and not InCombatLockdown() then
+        portalsLocked = demoRows ~= nil
+        for _, button in pairs(portalButtons) do configurePortal(button, button.city) end
     end
     applyNext()
     local nextKey = nextButton and nextButton.city and nextButton.city.key -- what the key casts right now
@@ -1447,13 +1554,18 @@ function UI.Refresh()
             row.name:SetTextColor(1, 1, 1)
         end
         -- an orange ! after someone who took earlier portals without a tip (the tooltip says how many)
-        setLayoutText(row.name, ticket.name .. (ns.Shop.FreeRides(ticket.name, ticket) > 0 and " |cffff8040!|r" or ""))
+        setLayoutText(row.name, ticket.name .. (not ticket.demo and ns.Shop.FreeRides(ticket.name, ticket) > 0 and " |cffff8040!|r" or ""))
         setLayoutText(row.dest.text, ticket.orderOnly and "|cff808080no portal|r" or ticket.dest or "|cffff8040where to?|r")
         -- Orders have their own measured column to the left of the x.
         local order = ns.db.orders and ticket.order
-        row.fill:SetShown(order and true or false)
-        setLayoutText(row.fill.text, order and (ns.Shop.OrderReady(ticket) and "Fill" or ns.Shop.OrderShort(order)) or "")
-        if order then
+        if ticket.whereOnly then
+            row.fill:Show()
+            setLayoutText(row.fill.text, "/who")
+        else
+            row.fill:SetShown(order and true or false)
+            setLayoutText(row.fill.text, order and (ns.Shop.OrderReady(ticket) and "Fill" or ns.Shop.OrderShort(order)) or "")
+        end
+        if order and not ticket.whereOnly then
             retip(row.fill) -- "open a trade" becomes "put in N stacks" under a resting cursor
         end
 
@@ -1468,6 +1580,7 @@ function UI.Refresh()
         rows[index]:Hide()
     end
     ticketFrame:SetShown(#tickets > 0)
+    if heads and heads.clear then heads.clear:SetShown(demoRows ~= nil) end
     UI.AdState()
     reflowBar()
     applyNames()
@@ -1538,6 +1651,108 @@ function UI.ToggleBar()
     end
 end
 
+function UI.HeadingHeight() return HEAD_H end
+
+-- Chat right-click "Where are they? (/who)" (2.2.0, idea from Khromium). Only
+-- with the game's newer menu system (Menu.ModifyMenu), which is made for
+-- add-ons adding entries. The older UnitPopup menus are never hooked: changing
+-- them taints the shared dropdown code and breaks Invite, Set Focus and the
+-- like for every menu. Without Menu.ModifyMenu there is no entry.
+local whoMenuAdded = false
+-- Chat names open the FRIEND menu on newer clients, but which menu a client
+-- (or a chat add-on) opens varies, so the entry goes on every player menu
+-- that shows someone else. /wooty debug menu prints the menu each right-click
+-- opens, to find the right one if the entry still doesn't show.
+local WHO_MENUS = { "friend", "player", "party", "raid_player", "target", "enemy_player",
+                    "chat_roster", "guild", "communities_guild_member", "communities_wow_member" }
+UI.debugMenu = false
+function UI.AddWhoMenu()
+    if whoMenuAdded or ns.customerMode ~= false then return whoMenuAdded end
+    local api = Menu
+    if not (type(api) == "table" and type(api.ModifyMenu) == "function") then return false end
+    local function readable(value) -- a plain, non-empty string, never a secret
+        return type(value) == "string" and not ns.IsSecret(value) and value ~= "" and value or nil
+    end
+    local function addEntry(owner, root, context, tag)
+        context = type(context) == "table" and context or {}
+        local name = readable(context.name)
+        if UI.debugMenu then
+            ns.Print("Menu opened: " .. tag .. " (name " .. tostring(name or "?") .. ")")
+        end
+        if not name or not (root and root.CreateButton) then return end
+        -- the realm: "Name-Realm" or the menu's server. Never surname: on Forever
+        -- that's the character's real surname ("Swiftmane"), not a realm.
+        local base, realm = name:match("^([^%-]+)%-(.+)$")
+        base = base or name
+        realm = realm or readable(context.server)
+        local me = readable(UnitName and UnitName("player"))
+        if not me then return end -- can't tell whether it's you: no entry
+        local myRealm = readable(GetNormalizedRealmName and GetNormalizedRealmName())
+        realm = realm and realm:gsub("%s", "")
+        if realm and myRealm and realm == myRealm then realm = nil end -- your own realm: the short name
+        if base == me and not realm then return end -- not on your own name
+        name = realm and (base .. "-" .. realm) or base
+        if root.CreateDivider then root:CreateDivider() end
+        root:CreateButton("Where are they? (/who)", function() ns.Shop.WhoFromMenu(name) end)
+    end
+    local fine = false
+    for _, which in ipairs(WHO_MENUS) do
+        local tag = "MENU_UNIT_" .. which:upper()
+        if pcall(api.ModifyMenu, tag, function(owner, root, context) addEntry(owner, root, context, tag) end) then
+            fine = true
+        end
+    end
+    whoMenuAdded = fine
+    return fine
+end
+
+-- Show or clear the sample rows. quiet: no chat line (the shop opening).
+function UI.Demo(on, quiet)
+    if not on then
+        if demoRows then
+            demoRows = nil
+            if not quiet then ns.Print("Demo cleared.") end
+            UI.Refresh()
+        end
+        return
+    end
+    if not bar then
+        ns.Print("Demo mode is for the mage's bar.")
+        return
+    elseif InCombatLockdown() then
+        ns.Print("Try the demo after combat.")
+        return
+    elseif ns.open or ns.onCall or realRows() then
+        ns.Print("The demo is for a closed shop: close it, end any On call shift and finish with your customers first.")
+        return
+    end
+    local now = time()
+    local function row(name, fields)
+        local entry = { name = name, fullName = name, demo = true, created = now, paid = 0, joined = false,
+                        travelled = false }
+        for key, value in pairs(fields) do entry[key] = value end
+        return entry
+    end
+    demoRows = {
+        row("Anna Sample", { class = "PRIEST", dest = "Undercity", joined = true, seenNear = true }),
+        row("Bram Example", { class = "WARRIOR", dest = "Thunder Bluff", joined = true, paid = 2500 }),
+        row("Cora Demo", { class = "ROGUE", dest = "Undercity" }),
+        row("Dex Preview", { class = "HUNTER", dest = "Thunder Bluff", whereOnly = true }),
+        row("Elle Trial", { class = "DRUID", orderOnly = true, order = { water = 2 } }),
+    }
+    if not ns.db.barShown then UI.ShowBar(true) end
+    ns.Print("Demo: sample customers on the bar. Nothing is sent, invited or traded, and the portal buttons don't cast or yell. /wooty demo or Clear demo clears them.")
+    UI.Refresh()
+end
+
+function UI.ApplyAlpha()
+    if not bar then return end
+    bar:SetBackdropColor(COLOR.bg[1], COLOR.bg[2], COLOR.bg[3], barAlpha())
+    for _, row in ipairs(rows) do
+        row:SetBackdropColor(COLOR.panel[1], COLOR.panel[2], COLOR.panel[3], rowAlpha())
+    end
+end
+
 function UI.ApplyScale()
     if not bar then return end
     if InCombatLockdown() then pendingScale = true; return end
@@ -1576,6 +1791,7 @@ function UI.Build()
     bar:SetFrameStrata("MEDIUM")
     bar:SetClampedToScreen(true)
     skin(bar, COLOR.bg)
+    bar:SetBackdropColor(COLOR.bg[1], COLOR.bg[2], COLOR.bg[3], barAlpha())
     bar:SetMovable(true)
     bar:EnableMouse(true)
     bar:RegisterForDrag("LeftButton")
@@ -1698,12 +1914,33 @@ function UI.Build()
     ticketFrame:SetPoint("TOPLEFT", bar, "BOTTOMLEFT", 0, -2)
     ticketFrame:SetSize(WIDTH, 1)
     ticketFrame:Hide()
+    -- the column headings (2.2.0, idea from Khromium)
+    heads = CreateFrame("Frame", nil, ticketFrame)
+    heads.name = label(heads, "GameFontDisableSmall")
+    heads.name:SetText("Player")
+    heads.dest = label(heads, "GameFontDisableSmall")
+    heads.dest:SetText("Going to")
+    heads.status = label(heads, "GameFontDisableSmall", "RIGHT")
+    heads.status:SetText("Status")
+    bar.heads = heads
+    local clear = CreateFrame("Button", nil, heads)
+    clear:SetPoint("RIGHT", -4, 0)
+    clear:SetSize(70, 14)
+    clear.text = label(clear, "GameFontNormalSmall", "RIGHT")
+    clear.text:SetAllPoints()
+    clear.text:SetText("Clear demo")
+    clear.text:SetTextColor(unpack(COLOR.accent))
+    clear:SetScript("OnClick", function() UI.Demo(false) end)
+    clear:Hide()
+    heads.clear = clear
+    positionHeads(WIDTH, minimumColumns())
 
     bar:SetShown(ns.db.barShown)
     UI.LayoutPortals()
     UI.Refresh()
     UI.RefreshSupply()
     UI.MinimapButton()
+    UI.AddWhoMenu()
 end
 
 ---------------------------------------------------------------------------
@@ -1826,8 +2063,7 @@ local function createMinimapButton()
     button.icon = button:CreateTexture(nil, "ARTWORK")
     button.icon:SetSize(20, 20)
     button.icon:SetPoint("TOPLEFT", 7, -5)
-    button.icon:SetTexture(UnitFactionGroup("player") == "Alliance" and "Interface\\Icons\\Spell_Arcane_PortalStormwind"
-        or "Interface\\Icons\\Spell_Arcane_PortalOrgrimmar")
+    button.icon:SetTexture(ns.ICON)
     button.icon:SetTexCoord(0.05, 0.95, 0.05, 0.95)
     local border = button:CreateTexture(nil, "OVERLAY")
     border:SetSize(53, 53)
@@ -1970,7 +2206,7 @@ local function dialog(name)
     local icon = titleBar:CreateTexture(nil, "ARTWORK")
     icon:SetSize(20, 20)
     icon:SetPoint("LEFT", 16, -1)
-    icon:SetTexture("Interface\\Icons\\Spell_Arcane_PortalOrgrimmar")
+    icon:SetTexture(ns.ICON)
     icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
     local title = label(titleBar, "GameFontNormalLarge")
     title:SetPoint("LEFT", icon, "RIGHT", 8, 0)

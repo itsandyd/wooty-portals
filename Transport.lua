@@ -218,12 +218,15 @@ local types = {
         return year and tonumber(year) >= 2000 and tonumber(week) <= 53
     end),
     weekCopper = money, lifeCopper = money, weekTips = count, lifeTips = count, buyers = count,
+    -- A relayed row's mage, and when the relayer heard that mage's own row (server time).
+    subject = textField(function(v) return T.Identity(v) ~= nil end), seen = integer(1101168000, 4102444800),
 }
 local private = { WHISPER = true }
 local presence = { WHISPER = true, GUILD = true, CHANNEL = true }
 local board = { WHISPER = true, GUILD = true, PARTY = true, RAID = true, CHANNEL = true }
 
--- Format 1|kind|field... . No sender, customer name or relay metadata in any schema.
+-- Format 1|kind|field... . No sender or customer name in any schema. Only V and Z
+-- (2.2.0) name someone else: a mage whose shared row or withdrawal is passed on.
 -- Priority 1 is serviced first. Same-priority packets retain admission order.
 local schemas = {}
 local function schema(kind, routes, priority, fields, states)
@@ -251,6 +254,10 @@ schema("H", { PARTY = true }, 2, "state", "query reply")
 schema("R", board, 3, "level week weekCopper weekTips lifeCopper lifeTips buyers version")
 schema("B", board, 3, "") -- board row request
 schema("W", board, 2, "") -- withdraw the sender's row
+-- 2.2.0: another mage's row or withdrawal, passed on to someone who asked (B).
+-- Older clients have no schema for these kinds and drop them unread.
+schema("V", private, 3, "subject seen level week weekCopper weekTips lifeCopper lifeTips buyers version")
+schema("Z", private, 2, "subject seen")
 
 local function encode(kind, data)
     local s = schemas[kind]

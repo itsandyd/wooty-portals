@@ -502,6 +502,8 @@ local function buildTargeting(page)
         "Someone asking for a portal to your city is, by definition, not in it.")
     check(page, "Trade, LFG, World and WootyPortals: skip requests that don't say where they are", db, "skipUnknownOrigin", 1,
         "Those channels are shared between cities. Leave off to invite anyway and let them come to you.")
+    check(page, "Instead of skipping them, hold them on the bar as \"where?\" with a /who button", db, "whereRows", 1,
+        "Needs the box above. Nothing is sent to them. Click /who: in your town they're invited as usual, somewhere else the row goes. Rows go after 90 seconds. Idea from Khromium.")
     check(page, "Only invite when they name a destination", db, "requireDestination", 1)
     check(page, "Skip other mages advertising portals", db, "skipSellers", 1)
 
@@ -699,6 +701,8 @@ local function buildMessages(page)
         true)
 
     heading(page, "Portal announcement")
+    check(page, "Short city names in the announcements and the advert (ORG, UC, TB, SW, IF, DARN)", db, "shortCityNames", 1,
+        "Shorter lines in /yell and the channels. Whispers and party chat keep the full names. Idea from Khromium.")
     check(page, "Announce when I click a portal button on the bar", db, "announceOnCast", 0.62)
     choice(page, "Announce in", { { "YELL", "/yell" }, { "SAY", "/say" } }, db, "announceChannel", 0.38)
     messageField(page, "announce")
@@ -1028,7 +1032,7 @@ local function buildBoard(page, closeBoard)
         refresh()
     end)
     newLine(page)
-    note(page, "Weeks start Monday at 00:00 UTC. Select a heading to sort. Hover for exact amounts or right-click a mage to hide them.", true)
+    note(page, "Weeks start Monday at 00:00 UTC. Select a heading to sort. Hover for exact amounts or right-click a mage to hide them. Grey rows were passed on by another Wooty player.", true)
 
     local columns = {
         { "#", "rank", .07 }, { "Mage", "name", .24 }, { "Week gold", "weekCopper", .15 },
@@ -1140,6 +1144,11 @@ local function buildBoard(page, closeBoard)
                 tip:AddLine("Per hour open (private): " .. gold(mage.lifeCopper * 3600 / mage.openSeconds))
             end
             if mage.reset then tip:AddLine("Unranked: reported counters went backwards.", 1, 0.6, 0.2) end
+            if mage.via then
+                local when = age(mage.seen)
+                tip:AddLine("Passed on by " .. mage.via:match("^[^%-]+") .. ", who saw it "
+                    .. (when == "now" and "just now" or when .. " ago") .. ". Not seen by you yet.", unpack(C.dim))
+            end
         end)
         buttons[i] = row
     end
@@ -1233,6 +1242,7 @@ local function buildBoard(page, closeBoard)
                     label:SetText(text[col])
                     if mage.self then label:SetTextColor(unpack(C.gold))
                     elseif mage.reset then label:SetTextColor(1, 0.65, 0.35)
+                    elseif mage.via then label:SetTextColor(unpack(C.dim))
                     else label:SetTextColor(1, 1, 1) end
                 end
             end
@@ -1302,7 +1312,7 @@ local function buildStats(page)
     if ns.Board and ns.char.board then
         local setting = { sharing = ns.char.board.sharing }
         local available, reason = ns.Transport.Available()
-        local hint = "Totals start with tips recorded on this character. Older account totals stay in Stats. Buyer names stay private."
+        local hint = "Totals start with tips recorded on this character. Older account totals stay in Stats. Buyer names stay private. Wooty players who see your row may pass it on to other Wooty players on your realm; turning sharing off asks them to drop it."
         if not available then
             hint = hint .. (reason == "account" and " This account can view the board but cannot send rows."
                 or " Sharing is unavailable on this client.")
@@ -1567,7 +1577,7 @@ local TOUR = {
 -- Only that page's Finish handler can commit the value the mage actually saw.
 TOUR[#TOUR + 1] = { "Mage leaderboard", function(page)
     note(page, "Open Leaderboard in settings or type /wooty board. Change sharing any time in Stats.")
-    note(page, "Other Wooty players can see your character name and level, Wooty version, gold tipped and paid rides this week and all time, and your all-time customer count. Customer names and chat stay private.")
+    note(page, "Other Wooty players can see your character name and level, Wooty version, gold tipped and paid rides this week and all time, and your all-time customer count. Customer names and chat stay private. Wooty players who see your row may pass it on to other Wooty players on your realm; turning sharing off asks them to drop it.")
     local saved = ns.char.board
     local available = ns.Transport.Available()
     if not sharingDraft then
@@ -1741,10 +1751,17 @@ local function buildGeneral(page)
     slider(page, "Bar size", db, "scale", 0.7, 1.6, 0.05, 0.5, function()
         ns.UI.ApplyScale()
     end)
+    slider(page, "Background opacity", db, "barAlpha", 0.2, 1, 0.05, 0.5, function()
+        ns.UI.ApplyAlpha()
+    end)
     newLine(page, 12)
     button(page, "Reset bar position", 150, function()
         ns.UI.ResetPosition()
     end)
+    button(page, "Show sample customers", 170, function()
+        ns.UI.Demo(not ns.UI.DemoOn())
+    end)
+    note(page, "With your shop closed, fills the bar with made-up customers so you can see how it looks. Nothing is sent, invited or traded. Click again, Clear demo on the bar, or /wooty demo to clear them. Idea from Khromium.", true)
 
     heading(page, "Key bindings")
     note(page,
