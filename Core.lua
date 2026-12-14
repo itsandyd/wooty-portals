@@ -2,13 +2,19 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.2.1"
+ns.VERSION = "2.2.2"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.2.2",
+        { mage = "Fixed trades that could get stuck so no one could trade you until a /reload. If a trade Wooty opens for you never shows up, Wooty now cancels it after about a minute, and /wooty trade cancel clears one at any time.",
+          customer = "Fixed trades that could get stuck so no one could trade you until a /reload." },
+        "Fixed the 'blocked from an action' popup some players saw, especially with a gamepad. Wooty no longer adds anything to right-click menus. The /who button on the bar's \"where?\" rows still works.",
+    },
     {
         version = "2.2.1",
         { mage = {
@@ -41,7 +47,6 @@ ns.NEWS_HISTORY = {
             text = "Short city names: in Settings › Messages › Portal announcement, tick Short city names to use ORG, UC, TB, SW, IF and DARN in your portal yells and the channel advert. Whispers and party chat keep the full names.",
             button = "Messages settings", open = function() ns.Options.Toggle("messages") end,
         } },
-        { mage = "If your game client has the newer right-click menus, right-click a name in chat and choose Where are they? (/who). Otherwise this entry doesn't appear." },
     },
     {
         version = "2.1.2",

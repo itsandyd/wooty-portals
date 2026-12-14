@@ -1653,58 +1653,12 @@ end
 
 function UI.HeadingHeight() return HEAD_H end
 
--- Chat right-click "Where are they? (/who)" (2.2.0, idea from Khromium). Only
--- with the game's newer menu system (Menu.ModifyMenu), which is made for
--- add-ons adding entries. The older UnitPopup menus are never hooked: changing
--- them taints the shared dropdown code and breaks Invite, Set Focus and the
--- like for every menu. Without Menu.ModifyMenu there is no entry.
-local whoMenuAdded = false
--- Chat names open the FRIEND menu on newer clients, but which menu a client
--- (or a chat add-on) opens varies, so the entry goes on every player menu
--- that shows someone else. /wooty debug menu prints the menu each right-click
--- opens, to find the right one if the entry still doesn't show.
-local WHO_MENUS = { "friend", "player", "party", "raid_player", "target", "enemy_player",
-                    "chat_roster", "guild", "communities_guild_member", "communities_wow_member" }
-UI.debugMenu = false
-function UI.AddWhoMenu()
-    if whoMenuAdded or ns.customerMode ~= false then return whoMenuAdded end
-    local api = Menu
-    if not (type(api) == "table" and type(api.ModifyMenu) == "function") then return false end
-    local function readable(value) -- a plain, non-empty string, never a secret
-        return type(value) == "string" and not ns.IsSecret(value) and value ~= "" and value or nil
-    end
-    local function addEntry(owner, root, context, tag)
-        context = type(context) == "table" and context or {}
-        local name = readable(context.name)
-        if UI.debugMenu then
-            ns.Print("Menu opened: " .. tag .. " (name " .. tostring(name or "?") .. ")")
-        end
-        if not name or not (root and root.CreateButton) then return end
-        -- the realm: "Name-Realm" or the menu's server. Never surname: on Forever
-        -- that's the character's real surname ("Swiftmane"), not a realm.
-        local base, realm = name:match("^([^%-]+)%-(.+)$")
-        base = base or name
-        realm = realm or readable(context.server)
-        local me = readable(UnitName and UnitName("player"))
-        if not me then return end -- can't tell whether it's you: no entry
-        local myRealm = readable(GetNormalizedRealmName and GetNormalizedRealmName())
-        realm = realm and realm:gsub("%s", "")
-        if realm and myRealm and realm == myRealm then realm = nil end -- your own realm: the short name
-        if base == me and not realm then return end -- not on your own name
-        name = realm and (base .. "-" .. realm) or base
-        if root.CreateDivider then root:CreateDivider() end
-        root:CreateButton("Where are they? (/who)", function() ns.Shop.WhoFromMenu(name) end)
-    end
-    local fine = false
-    for _, which in ipairs(WHO_MENUS) do
-        local tag = "MENU_UNIT_" .. which:upper()
-        if pcall(api.ModifyMenu, tag, function(owner, root, context) addEntry(owner, root, context, tag) end) then
-            fine = true
-        end
-    end
-    whoMenuAdded = fine
-    return fine
-end
+-- No entries in the game's right-click menus (2.2.2). 2.2.0 added "Where are
+-- they? (/who)" to the chat and unit frame menus through Menu.ModifyMenu; a
+-- gamepad player then got "blocked from an action only available to the
+-- Blizzard UI". Any add-on code in those menus can taint the game's own
+-- Target, Focus and Invite, so Wooty stays out of them. The bar's where?
+-- rows keep their /who button.
 
 -- Show or clear the sample rows. quiet: no chat line (the shop opening).
 function UI.Demo(on, quiet)
@@ -1940,7 +1894,6 @@ function UI.Build()
     UI.Refresh()
     UI.RefreshSupply()
     UI.MinimapButton()
-    UI.AddWhoMenu()
 end
 
 ---------------------------------------------------------------------------

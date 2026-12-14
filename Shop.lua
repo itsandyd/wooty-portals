@@ -1606,28 +1606,6 @@ do
         return peerKey(a) == peerKey(b) -- a bare name is on the local realm (or Forever's no-realm names)
     end
 
-    -- The chat menu's "Where are they? (/who)": their where? row's /who when
-    -- they have one, otherwise a plain /who whose answer the game shows.
-    function Shop.WhoFromMenu(name)
-        if type(name) ~= "string" or name == "" then return end
-        local found
-        for _, entry in pairs(ns.held) do
-            if samePlayer(entry.fullName or entry.name, name) then
-                if found then found = false break end -- two rows could be them: just the /who
-                found = entry
-            end
-        end
-        if found then
-            Shop.WhereWho(found)
-            return
-        end
-        if whoAsk then
-            ns.Print("Waiting for the last /who's answer first.")
-            return
-        end
-        Shop.SendWhoFor(name)
-    end
-
     function Shop.WhereWho(entry)
         if not (entry and entry.whereOnly and not entry.demo and ns.held[entry.name] == entry) or Shop.WhoPending(entry) then return end
         if whoAsk or Shop.WhoWait() > 0 then -- the row stays; try again in a moment
@@ -3003,6 +2981,119 @@ function Shop.ConjureSpell(item)
     return item.kind == "food" and "Conjure Food" or "Conjure Water"
 end
 
+-- Wooty's own trade requests (2.2.2). One the other side never answers (they
+-- were going through the portal, say) leaves the game holding a trade with no
+-- window: anyone who trades you is told you're busy and you can't trade
+-- anyone, until a reload. So a request of ours that no trade window follows
+-- within WAIT seconds is cancelled: longer than the 60 seconds the
+-- game's "Trade with ...?" box gives the other side to answer. Only ours: a
+-- trade window, someone else's request, a trade that closed or one you asked
+-- for yourself (the game's menus) in between leaves it alone, as does a
+-- request the game wouldn't make. Nothing is saved, so a reload (which ends
+-- the game's trade too) forgets it. Kept apart from the fill code below:
+-- this timer only ever cancels.
+-- One table, as this file is near Lua's limit of 200 locals. log: recent
+-- trade events, oldest first ({ at = GetTime(), event, who }); last and
+-- pending: requests ({ name, at, shown, other, cancelled, failed }).
+local tradeAsk = { WAIT = 65, LOG = 12, log = {}, asking = false, hooked = false,
+                   EVENTS = { TRADE_REQUEST = true, TRADE_REQUEST_CANCEL = true, TRADE_SHOW = true, TRADE_CLOSED = true } }
+
+function tradeAsk.readable(who)
+    if ns.IsSecret(who) or type(who) ~= "string" or who == "" then return nil end
+    return who
+end
+
+function tradeAsk.note(event, who)
+    local log = tradeAsk.log
+    log[#log + 1] = { at = GetTime(), event = event, who = tradeAsk.readable(who) }
+    if #log > tradeAsk.LOG then table.remove(log, 1) end
+end
+
+-- The trade ended or someone else's began: our request is no longer waiting.
+-- who: the partner of a trade window that opened, if it did.
+function tradeAsk.answered(opened, who)
+    local ask = tradeAsk.pending
+    tradeAsk.pending = nil
+    if ask and opened then
+        who = tradeAsk.readable(who)
+        if who and peerKey(who) ~= peerKey(ask.address) then ask.other = who else ask.shown = true end
+    end
+end
+
+function tradeAsk.boxUp()
+    return StaticPopup_Visible and StaticPopup_Visible("TRADE") and true or false
+end
+
+-- Asks the game for a trade with them (inside the click) and, should no
+-- window follow, cancels it. While one is waiting, another click only says
+-- so and gives nil. name: as shown; address: their name-realm, if known.
+-- Without the hook that sees requests you make yourself, nothing is
+-- cancelled: Wooty couldn't tell yours from its own.
+local function askTrade(unit, name, address)
+    if tradeAsk.pending then
+        ns.Print("Still waiting for " .. tradeAsk.pending.name .. " to answer your trade. Wooty cancels it "
+            .. math.max(1, math.ceil(tradeAsk.pending.at + tradeAsk.WAIT - GetTime())) .. " s from now, or type"
+            .. " |cff69ccf0/wooty trade cancel|r.")
+        return
+    end
+    if tradeAsk.hooked == false and hooksecurefunc then
+        tradeAsk.hooked = pcall(hooksecurefunc, "InitiateTrade", function(asked)
+            -- anyone else's request (yours from the game's menus, another
+            -- add-on's) is never Wooty's to cancel
+            if tradeAsk.asking ~= asked then tradeAsk.answered() end
+        end) and true or nil
+    end
+    local boxUp = tradeAsk.boxUp() -- someone's "Trade with ...?" is already waiting on you
+    local ask = { name = name, address = address or name, at = GetTime() }
+    tradeAsk.last = ask
+    tradeAsk.note("Wooty asked", name)
+    tradeAsk.pending, tradeAsk.asking = ask, unit -- before the call: a hook may ask for another trade within it
+    local fine = pcall(InitiateTrade, unit)
+    tradeAsk.asking = false
+    if tradeAsk.pending ~= ask then
+        return true -- someone else's request came within ours: never Wooty's to cancel
+    elseif not fine or boxUp or not tradeAsk.hooked then
+        tradeAsk.pending, ask.failed = nil, true -- nothing of ours for the game to hold, or no telling it from yours
+        return true
+    end
+    C_Timer.After(tradeAsk.WAIT, function()
+        if tradeAsk.pending ~= ask then return end
+        tradeAsk.pending = nil
+        if TradeFrame and TradeFrame:IsShown() then ask.shown = true; return end
+        local cancelled = CancelTrade and pcall(CancelTrade)
+        if cancelled then
+            ask.cancelled = true -- not protected, so fine in combat too
+            tradeAsk.note("Wooty cancelled", name)
+            ns.Print("The trade with " .. name .. " never opened, so Wooty cancelled it. Try again when they're next"
+                .. " to you.")
+        else
+            tradeAsk.note("Wooty couldn't cancel", name)
+            ns.Print("The trade with " .. name .. " never opened and Wooty couldn't cancel it. If others are told you're"
+                .. " busy, type /reload.")
+        end
+    end)
+    return true
+end
+
+-- /wooty trade cancel: ends whatever trade or request the game is holding.
+function Shop.CancelTrade()
+    tradeAsk.pending = nil
+    if CancelTrade and pcall(CancelTrade) then
+        tradeAsk.note("You cancelled")
+        ns.Print("Cancelled any trade or trade request you had open.")
+    else
+        ns.Print("Couldn't cancel the trade. If others are told you're busy, type /reload.")
+    end
+end
+
+-- Every trade event goes in the log for /wooty debug trade, before the event
+-- routing below, so it works for customers too.
+function Shop.NoteTradeEvent(event, who)
+    if not tradeAsk.EVENTS[event] then return end
+    if event == "TRADE_SHOW" then who = ns.Transport.UnitAddress("NPC") end
+    tradeAsk.note(event, event ~= "TRADE_CLOSED" and event ~= "TRADE_REQUEST_CANCEL" and who or nil)
+end
+
 local function tradeIsOpen()
     return TradeFrame and TradeFrame:IsShown()
 end
@@ -3039,8 +3130,10 @@ function Shop.TradeItem(itemID)
     if tradeIsOpen() then
         pcall(addToTrade, itemID)
     elseif UnitExists("target") and UnitIsPlayer("target") and not UnitIsUnit("target", "player") then
-        InitiateTrade("target")
-        ns.Print("Opening a trade with your target. Right-click the item again to add it.")
+        local address = ns.Transport.UnitAddress("target")
+        if askTrade("target", address or "your target", address) then
+            ns.Print("Opening a trade with your target. Right-click the item again to add it.")
+        end
     else
         ns.Print("Target the customer (or open a trade with them) first, then right-click again.")
     end
@@ -3250,6 +3343,22 @@ local function fillTrade(entry)
     end
 end
 
+-- Whether the game says they're out of trade range: out of sight, or not
+-- within trading distance. Anything else is "don't know" and the trade is
+-- tried, so the game answers: a nil, a secret value, an error, a missing API,
+-- or combat, when newer clients restrict the distance check.
+local function tooFar(unit)
+    local visible = UnitIsVisible and UnitIsVisible(unit)
+    if not ns.IsSecret(visible) and visible == false then
+        return true
+    end
+    if CheckInteractDistance and not InCombatLockdown() then
+        local fine, near = pcall(CheckInteractDistance, unit, 2) -- 2: trade distance
+        return fine and not ns.IsSecret(near) and near == false
+    end
+    return false
+end
+
 -- The order button's click, two of them. With no trade open, the first only
 -- opens one with their group unit or your target (inside the click). With
 -- their trade open (that one, or one they opened), a click puts the order in.
@@ -3278,24 +3387,13 @@ function Shop.FillOrder(entry)
         ns.Print("Target " .. entry.name .. " (or ask them to open a trade with you), then click their order again.")
         return
     end
-    pcall(InitiateTrade, unit)
-    ns.Print("Opening a trade with " .. entry.name .. ". Click their order again to put it in.")
-end
-
--- Whether the game says they're out of trade range: out of sight, or not
--- within trading distance. Anything else is "don't know" and the trade is
--- tried, so the game answers: a nil, a secret value, an error, a missing API,
--- or combat, when newer clients restrict the distance check.
-local function tooFar(unit)
-    local visible = UnitIsVisible and UnitIsVisible(unit)
-    if not ns.IsSecret(visible) and visible == false then
-        return true
+    if tooFar(unit) then
+        ns.Print(entry.name .. " is too far away to trade.")
+        return
     end
-    if CheckInteractDistance and not InCombatLockdown() then
-        local fine, near = pcall(CheckInteractDistance, unit, 2) -- 2: trade distance
-        return fine and not ns.IsSecret(near) and near == false
+    if askTrade(unit, entry.name, address) then
+        ns.Print("Opening a trade with " .. entry.name .. ". Click their order again to put it in.")
     end
-    return false
 end
 
 -- Right-click on a row's name: opens a trade with them (their group unit or
@@ -3322,7 +3420,7 @@ function Shop.TradeWith(entry)
         ns.Print(entry.name .. " is too far away to trade.")
         return
     end
-    pcall(InitiateTrade, unit)
+    askTrade(unit, entry.name, address)
 end
 
 local function onTradeShow()
@@ -3343,6 +3441,7 @@ local function onTradeShow()
     elseif entry then
         target = shortName(entry.fullName or entry.name) .. (name:match("(%-.+)$") or "")
     end
+    tradeAsk.answered(true, name)
     trade = { name = entry and entry.name or (name and shortName(name)), target = target,
               ambiguous = ambiguous, money = 0, fills = {} }
     associateTrade(trade, entry)
@@ -3379,6 +3478,7 @@ local function onTradeAccept(playerAccepted, targetAccepted)
 end
 
 local function onTradeClosed()
+    tradeAsk.answered()
     local current = trade
     if current and not current.closed then
         if not current.accepted and not current.done then snapshotFillLevels(current) end
@@ -3395,6 +3495,37 @@ local function onTradeClosed()
         end
     end)
     refreshUI() -- order buttons go back to what's ordered
+end
+
+-- /wooty debug trade: what the game and Wooty know about trades right now.
+function Shop.DebugTrade()
+    local function yes(value) return value and "yes" or "no" end
+    local now = GetTime()
+    local shown = tradeIsOpen() and true or false
+    local visible = shown and TradeFrame.IsVisible and TradeFrame:IsVisible() and true or false
+    local partner = ns.Transport.UnitAddress("NPC") or tradePartner()
+    local popup = tradeAsk.boxUp()
+    local lines = { ("Trade window shown: %s, visible: %s, with: %s. \"Trade with ...?\" box up: %s."):format(
+        yes(shown), yes(visible), partner or "nobody", yes(popup)) }
+    local ask = tradeAsk.last
+    if ask then
+        local state = ask.shown and "its window opened"
+            or ask.other and ("a trade with " .. ask.other .. " opened instead")
+            or ask.cancelled and "no window followed, so Wooty cancelled it"
+            or ask.failed and "the game didn't take it (or someone's request was already up), so nothing to cancel"
+            or tradeAsk.pending == ask and "waiting for the window"
+            or "no window; the trade ended or another request came first"
+        lines[#lines + 1] = ("Wooty's last trade request: %s, %ds ago, %s."):format(ask.name, math.floor(now - ask.at), state)
+    else
+        lines[#lines + 1] = "Wooty hasn't asked for a trade since the last reload."
+    end
+    if #tradeAsk.log == 0 then
+        lines[#lines + 1] = "No trade events since the last reload."
+    end
+    for _, e in ipairs(tradeAsk.log) do
+        lines[#lines + 1] = ("  %ds ago: %s%s"):format(math.floor(now - e.at), e.event, e.who and (" " .. e.who) or "")
+    end
+    return lines
 end
 
 ---------------------------------------------------------------------------
@@ -4447,6 +4578,10 @@ function handlers.TRADE_PLAYER_ITEM_CHANGED(index)
 end
 handlers.TRADE_ACCEPT_UPDATE = onTradeAccept
 handlers.TRADE_CLOSED = onTradeClosed
+function handlers.TRADE_REQUEST() -- someone else's request: never ours to cancel
+    tradeAsk.answered()
+end
+handlers.TRADE_REQUEST_CANCEL = function() tradeAsk.answered() end
 handlers.UNIT_SPELLCAST_START = onSpellcastStart
 handlers.UNIT_SPELLCAST_SUCCEEDED = onSpellcast
 handlers.CHAT_MSG_CHANNEL_NOTICE = Channel.OnNotice
@@ -4651,6 +4786,7 @@ for event in pairs(handlers) do
 end
 
 frame:SetScript("OnEvent", function(_, event, ...)
+    Shop.NoteTradeEvent(event, ...)
     -- Only the shared channel and initialization belong to both event routes.
     -- In particular, a buyer's logout must not clear a mage's resume flag.
     if event ~= "ADDON_LOADED" and event ~= "PLAYER_LOGIN" then
@@ -4703,9 +4839,12 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
         Shop.TestOrder(line)
         return
     end
-    if command == "debug" and rest:lower() == "menu" then
-        ns.UI.debugMenu = not ns.UI.debugMenu
-        ns.Print("Menu debug " .. (ns.UI.debugMenu and "on: right-click a name in chat and I'll print which menu opened." or "off."))
+    if command == "debug" and rest:lower() == "trade" then
+        for _, line in ipairs(Shop.DebugTrade()) do ns.Print(line) end
+        return
+    end
+    if command == "trade" and rest:lower() == "cancel" then
+        Shop.CancelTrade()
         return
     end
     if command == "debug" and rest:lower() == "board" then
