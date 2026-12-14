@@ -147,8 +147,9 @@ function Shop.SetOpen(open)
         if IsInGroup() and not UnitIsGroupLeader("player") then
             ns.Print("You are in a group you don't lead, so invites will fail until you leave it.")
         end
+        Shop.CheckRunesFree()
         if not Shop.CanPort() then
-            ns.Print("You have no Rune of Portals, so nobody will be invited until you buy some.")
+            ns.Print("You have no Rune of Portals, so nobody will be invited until you buy some." .. Shop.RUNES_FREE_HINT)
         end
         Shop.OnRoster()
     else
@@ -642,7 +643,7 @@ end
 local function runesOut(name)
     if not runesOutSaid then
         runesOutSaid = true
-        ns.Print("Out of Rune of Portals, so " .. name .. " wasn't invited. Buy more and invites start again.")
+        ns.Print("Out of Rune of Portals, so " .. name .. " wasn't invited. Buy more and invites start again." .. Shop.RUNES_FREE_HINT)
     end
 end
 
@@ -4511,6 +4512,7 @@ function handlers.SPELLS_CHANGED()
     C_Timer.After(1, function()
         spellsPending = false
         ns.RefreshPortals()
+        Shop.CheckRunesFree() -- a portal just learnt may be one that uses no rune
         if ns.MageCalls and ns.onCall then ns.MageCalls.SettingsChanged() end
         if ns.UI and ns.UI.LayoutPortals then
             ns.UI.LayoutPortals()
@@ -4606,6 +4608,15 @@ local lastRunes, atMerchant
 local merchantAt = -math.huge -- GetTime() a vendor window last opened
 local castRunes -- runes in the bags as the last portal cast began
 local warnedAt -- the count the last "only N left" line was for
+-- Portals that use no rune (2.2.3): bagsRead (a bag update has come in, so
+-- an empty count is real), probed (the game said this session that a portal
+-- casts with no rune), off (a portal used a rune this session: don't ask again
+-- until the talents change), talents (talent changes, so a cast's late look at
+-- the bags can tell), retry (a look once a cooldown is over is due), usableAt.
+local R = { talents = 0, usableAt = -math.huge }
+
+-- Added to the out-of-runes lines, for portals a talent makes free.
+Shop.RUNES_FREE_HINT = " If your portals don't use runes (a talent), tick 'My portals don't use runes' in Settings › General."
 
 function Shop.HasBags()
     return C_Container and C_Container.GetContainerNumSlots and true or false
@@ -4627,10 +4638,176 @@ function Shop.RuneCount()
     return count
 end
 
+-- Portals use no rune: ticked by hand (or learnt from a cast, as before
+-- 2.2.3), or found by asking the game this session.
+function Shop.PortalsFree()
+    return ns.db.runesFree or R.probed or false
+end
+
 -- Whether a portal can be cast for a customer: runes in the bags, or portals
 -- that use none. True when the client can't read the bags.
 function Shop.CanPort()
-    return ns.db.runesFree or not Shop.HasBags() or Shop.RuneCount() > 0
+    return Shop.PortalsFree() or not Shop.HasBags() or Shop.RuneCount() > 0
+end
+
+-- Mage calls: a rune in the bags, or the game said this session that portals
+-- need none. The tick box alone isn't enough here (as since 2.0.1).
+function Shop.RunesReady()
+    return R.probed or Shop.RuneCount() > 0
+end
+
+-- The game's answer to "could this spell be cast now?": true, false, or nil
+-- when the client has no such call.
+function R.spellUsable(spell)
+    if C_Spell and C_Spell.IsSpellUsable then
+        return C_Spell.IsSpellUsable(spell)
+    elseif IsUsableSpell then
+        return IsUsableSpell(spell)
+    end
+end
+
+-- How long until the spell is ready (the global cooldown too): 0 when ready,
+-- a number of seconds while it cools down, nil when the client can't say
+-- (no cooldown call, no answer, or a value that can't be read). Only 0 lets
+-- an answer about the spell count.
+function R.cooldownLeft(spell)
+    local start, duration
+    if C_Spell and C_Spell.GetSpellCooldown then
+        local info = C_Spell.GetSpellCooldown(spell)
+        if type(info) == "table" then
+            start, duration = info.startTime, info.duration
+        end
+    elseif GetSpellCooldown then
+        start, duration = GetSpellCooldown(spell)
+    end
+    if ns.IsSecret(start) or ns.IsSecret(duration) or type(start) ~= "number" or type(duration) ~= "number" then
+        return nil
+    end
+    if start <= 0 or duration <= 0 then
+        return 0
+    end
+    return math.max(0, start + duration - GetTime())
+end
+
+-- Free or not changed: the bar, the settings box and the On call offer follow.
+function R.changed()
+    if ns.UI and ns.UI.RefreshSupply then
+        ns.UI.RefreshSupply()
+    end
+    if ns.Options and ns.Options.RefreshRunes then
+        ns.Options.RefreshRunes()
+    end
+    if ns.onCall and ns.MageCalls and ns.MageCalls.SettingsChanged then
+        ns.MageCalls.SettingsChanged()
+    end
+end
+
+-- The tick box, by hand. Unticking it also stops Wooty asking the game this
+-- session and later ones, until it's ticked again.
+function Shop.RunesFreeByHand(on)
+    ns.db.runesFree = on and true or false
+    ns.db.runesFreeAuto = on and true or false
+    if not on then
+        R.probed = nil
+    end
+    R.changed()
+    if on then
+        Shop.CheckRunesFree() -- calls need the game's own answer, not just the box
+    end
+end
+
+-- Portals that use no rune, found without a cast (2.2.3). With no rune in the
+-- bags nobody is invited, so no portal is cast and RunesAfterCast never gets
+-- to look. So with none, ask the game whether a portal I know could be cast
+-- now: if it says yes, it needs no rune (a talent that makes class spells
+-- free). Only a plain yes counts: no is also the answer when out of mana,
+-- moving or indoors. Nothing is decided in combat, before the bags are read,
+-- while the spell cools down (it looks again once it's ready), on a client
+-- without the calls, or once the player has unticked "My portals don't use
+-- runes" by hand. The answer is kept for this session and this character
+-- only: it is asked again after a reload, on another mage, and after a talent
+-- change. A cast that uses a rune ends it (RunesAfterCast).
+-- NOTE: needs an in-game check that Forever's IsUsableSpell / C_Spell.IsSpellUsable
+-- really says no for a portal with no rune, and yes with the talent.
+-- Checked as the shop opens, On call starts, the bags change, after combat,
+-- after a talent change, as spells are learnt, and (at most every 5 s) as
+-- spells become usable. Asked even with the box ticked: calls need the
+-- game's own answer (Shop.RunesReady). retrying: the one look after a
+-- cooldown, which doesn't set up another.
+function Shop.CheckRunesFree(retrying)
+    if R.probed or R.off or ns.db.runesFreeAuto == false or not R.bagsRead
+        or not Shop.HasBags() or Shop.RuneCount() > 0 then
+        return
+    end
+    if InCombatLockdown() or (UnitAffectingCombat and UnitAffectingCombat("player")) then
+        return
+    end
+    local wait
+    for _, city in ipairs(ns.CITIES) do
+        local spell = city.known and city.castID
+        if spell then
+            local ok, usable, left = pcall(function()
+                local left = R.cooldownLeft(spell)
+                if left == 0 then
+                    return (R.spellUsable(spell)) -- the first answer only: the second is "out of mana"
+                end
+                return nil, left
+            end)
+            if ok and not ns.IsSecret(usable) and usable == true then
+                local was = Shop.PortalsFree()
+                R.probed = true
+                runesOutSaid = false
+                if not was then
+                    ns.Print("Your portals cast with no Rune of Portals, so invites go out and rune warnings and rune costs are off.")
+                end
+                R.changed()
+                return
+            elseif ok and type(left) == "number" and left > 0 then
+                wait = math.min(wait or left, left)
+            end
+        end
+    end
+    if wait and not R.retry and not retrying then
+        R.retry = true
+        C_Timer.After(math.min(wait, 60) + 0.1, function()
+            R.retry = nil
+            Shop.CheckRunesFree(true)
+        end)
+    end
+end
+
+-- Talents changed: ask the game again.
+function handlers.CHARACTER_POINTS_CHANGED()
+    R.talents = R.talents + 1
+    local was = R.probed
+    R.probed, R.off = nil, nil
+    if was then
+        R.changed()
+    end
+    Shop.CheckRunesFree()
+end
+
+-- Spells became usable or not (mana back, say): with none in the bags while
+-- selling, ask again, at most every 5 s; one that comes sooner is asked at the
+-- end of the 5 s, so the last change isn't lost.
+function handlers.SPELL_UPDATE_USABLE()
+    if not (ns.open or ns.onCall) or R.probed or R.usableDue then
+        return
+    end
+    local wait = 5 - (GetTime() - R.usableAt)
+    if wait <= 0 then
+        R.usableAt = GetTime()
+        Shop.CheckRunesFree()
+    else
+        R.usableDue = true
+        C_Timer.After(wait, function()
+            R.usableDue = nil
+            if (ns.open or ns.onCall) and not R.probed then
+                R.usableAt = GetTime()
+                Shop.CheckRunesFree()
+            end
+        end)
+    end
 end
 
 function Shop.RunesBeforeCast()
@@ -4659,27 +4836,44 @@ function Shop.RunesAfterCast(cast)
     if not before then
         return -- no start seen, or no bags to read
     end
-    local castAt, shopping = GetTime(), atMerchant
+    local castAt, shopping, talents = GetTime(), atMerchant, R.talents
     C_Timer.After(2, function()
         local count = Shop.RuneCount()
+        -- a talent change meanwhile: this cast says nothing about the talents
+        -- now, so it can't make portals free, and a rune it used doesn't undo
+        -- what the game said since (R.probed)
+        local stale = talents ~= R.talents
         if count > before or shopping or atMerchant or merchantAt >= castAt then
             return -- bought some meanwhile: can't tell
         elseif count == before then
-            if not ns.db.runesFree then
-                ns.db.runesFree = true
+            if not stale and not ns.db.runesFree and ns.db.runesFreeAuto ~= false then
+                local was = Shop.PortalsFree()
+                ns.db.runesFree = true -- kept, as in 2.2.2, so a reload invites at once
                 runesOutSaid = false
-                ns.Print("That portal used no rune, so rune warnings and rune costs are off.")
+                if not was then
+                    ns.Print("That portal used no rune, so rune warnings and rune costs are off.")
+                end
+                R.changed()
             end
             if cast then
-                cast.c = 0
+                cast.c = 0 -- no rune went, whatever the talents are now
             end
         else
-            if ns.db.runesFree then
+            if not stale then
+                R.off = true
+            end
+            if Shop.PortalsFree() then
                 ns.db.runesFree = false
-                ns.Print("That portal used a rune, so rune warnings and rune costs are back on.")
+                if not stale then
+                    R.probed = nil
+                end
+                if not Shop.PortalsFree() then
+                    ns.Print("That portal used a rune, so rune warnings and rune costs are back on.")
+                end
                 if cast then
                     cast.c = ns.db.runeCost or 0
                 end
+                R.changed()
             end
             warnRunes(count)
         end
@@ -4730,6 +4924,7 @@ function handlers.MERCHANT_CLOSED()
 end
 
 function handlers.BAG_UPDATE_DELAYED()
+    R.bagsRead = true
     local count = Shop.RuneCount()
     if atMerchant and lastRunes and count > lastRunes then
         ns.Stats.RunesBought(count - lastRunes, ns.db.runeCost or 0)
@@ -4743,6 +4938,7 @@ function handlers.BAG_UPDATE_DELAYED()
     if warnedAt and count > warnedAt then
         warnedAt = nil -- bought some: the same count warns again on the way down
     end
+    Shop.CheckRunesFree()
     if ns.UI and ns.UI.RefreshSupply then
         ns.UI.RefreshSupply()
     end
@@ -4752,6 +4948,7 @@ function handlers.PLAYER_REGEN_ENABLED()
     if ns.UI and ns.UI.AfterCombat then
         ns.UI.AfterCombat()
     end
+    Shop.CheckRunesFree()
     Channel.AfterCombat()
     if inputPending and ns.db.adRepeat then
         Shop.ListenForInput()

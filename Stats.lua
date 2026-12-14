@@ -34,7 +34,7 @@ end
 -- Returns the entry, so the cost can be put right once the bags show what it used.
 function Stats.Cast(destination)
     local entry = { t = time(), z = ns.MyCity() or ns.MyZone(), d = destination,
-                    c = ns.db.runesFree and 0 or (ns.db.runeCost or 0) }
+                    c = ns.Shop.PortalsFree() and 0 or (ns.db.runeCost or 0) }
     push(data().casts, entry, MAX_SALES)
     return entry
 end

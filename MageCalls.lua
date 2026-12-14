@@ -160,7 +160,7 @@ end
 local function offer()
     if not ns.onCall then return "Off call" end
     if not taking() or reserved() or pendingCount() >= 3 then return "Busy" end
-    if Shop.RuneCount() == 0 then return "Need a portal rune" end
+    if not Shop.RunesReady() then return "Need a portal rune" end
     local room, why = Shop.RoomFor(Shop.Pending())
     if not room then return why == "notleader" and "Party leader required" or "Busy" end
     local town, resting = M.Location()
@@ -362,7 +362,7 @@ end
 local function unavailable(c)
     if not taking() or Shop.IsBlocked(c.sender) then return "closed" end
     local arrival = M.SettlementNames[c.destination] or c.destination
-    if arrival == c.town or not ns.DestEnabled(c.destination) or Shop.RuneCount() == 0 then return "unavailable" end
+    if arrival == c.town or not ns.DestEnabled(c.destination) or not Shop.RunesReady() then return "unavailable" end
     if reserved() or not Shop.RoomFor(Shop.Pending()) or Shop.TicketFor(c.sender) or member(c) then return "busy" end
     if Shop.HeldOff(c.sender) then return "cooldown" end
     local town, rest = M.Location()
@@ -586,6 +586,7 @@ function M.SetOnCall(on, openingShop)
         ns.Net.ClickJoin() -- and for the hidden data channel, if a timer couldn't join it
         ns.recentAsk, ns.invitedBy = {}, nil
         ns.RefreshPortals()
+        Shop.CheckRunesFree() -- portals that use no rune, for a mage with none in the bags (2.2.3)
     end
     M.SettingsChanged()
     if on then
@@ -800,7 +801,7 @@ function M.ScrollUnit(c)
     if not c or c ~= remoteRide or InCombatLockdown()
         or c.passageCast or c.away or attempt or not c.ticket.joined or not c.restAt or GetTime() - c.restAt >= REST_GRACE
         or GetTime() >= c.expires or Shop.IsBlocked(c.sender)
-        or not ns.DestEnabled(c.destination) or Shop.RuneCount() == 0 or not hasScroll() then return end
+        or not ns.DestEnabled(c.destination) or not Shop.RunesReady() or not hasScroll() then return end
     local town, resting = M.Location()
     if resting and town == c.origin and M.IsRemoteTown(town) then return pickupParty(c) end
 end

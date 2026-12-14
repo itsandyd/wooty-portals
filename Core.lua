@@ -2,13 +2,20 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.2.2"
+ns.VERSION = "2.2.3"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.2.3",
+        { mage = {
+            text = "Portals that use no runes (for example from a talent) are now noticed automatically, so invites work with an empty rune stack. The 'My portals don't use runes' box is now on the General page.",
+            button = "General settings", open = function() ns.Options.Toggle("general") end,
+          } },
+    },
     {
         version = "2.2.2",
         { mage = "Fixed trades that could get stuck so no one could trade you until a /reload. If a trade Wooty opens for you never shows up, Wooty now cancels it after about a minute, and /wooty trade cancel clears one at any time.",
@@ -333,7 +340,8 @@ local DEFAULTS = {
 
     runeCost = 1800, -- what one Rune of Portals costs you, in copper; taken off tips to show profit
     runeWarn = 5, -- say so after a portal leaves fewer runes than this; 0 never warns
-    runesFree = false, -- portals use no rune (ticked by hand, or found after a cast): no cost, no warnings
+    runesFree = false, -- portals use no rune (ticked by hand, or learnt from a cast): no cost, no warnings
+    runesFreeAuto = true, -- with no rune in the bags, ask the game each session whether portals still cast (2.2.3); off once unticked by hand
     portalPrice = 1800, -- suggested starting tip in copper (a Rune of Portals costs about 18s); 0 to not mention one
     adChannels = { GENERAL = true, TRADE = true, LFG = false, DEFENSE = false, YELL = false, SAY = false },
     adStock = true, -- add ticked food and water to the advert

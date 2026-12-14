@@ -918,7 +918,7 @@ function UI.RefreshSupply()
     end
     -- white, orange under the warning level, red at none; "Runes free" when portals use none
     local runes = ns.Shop.RuneCount()
-    if ns.db.runesFree then
+    if ns.Shop.PortalsFree() then
         setLayoutText(supply.runes, "Runes free")
     else
         local color = runes == 0 and "|cffff4040" or runes < (tonumber(ns.db.runeWarn) or 0) and "|cffff8040"

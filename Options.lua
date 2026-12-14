@@ -17,6 +17,7 @@ local HOVER = { 0.16, 0.19, 0.25, 1 }
 local window, scrollFrame
 local pages, navButtons = {}, {}
 local currentTab = "targeting"
+local runesBox -- "My portals don't use runes" on the General page (Options.RefreshRunes)
 
 ---------------------------------------------------------------------------
 -- Layout: widgets are placed left to right and wrap like words in a line.
@@ -235,6 +236,7 @@ local function check(page, title, tbl, key, fraction, hint, onChange)
     end
     place(page, frame, fraction, height)
     onRefresh(page, update)
+    frame.Refresh = update
     return frame
 end
 
@@ -663,12 +665,7 @@ local function buildMessages(page)
     slider(page, "Warn me when runes drop below (0: never)", db, "runeWarn", 0, 20, 1, 0.5, function()
         ns.UI.RefreshSupply()
     end)
-    newLine(page, 10)
-    check(page, "My portals don't use runes", db, "runesFree", 1,
-        "Ticked by itself when a portal leaves your runes untouched, and unticked when one uses a rune. While it's ticked, portals cost nothing on the Stats tab and there are no rune warnings. With it off, nobody is invited once you're out of runes.",
-        function()
-            ns.UI.RefreshSupply()
-        end)
+    note(page, "Portals that use no runes (a talent): tick My portals don't use runes in General.", true)
 
     heading(page, "Starting price")
     field(page, "Portal tips start at (press Enter)", 0.4, function()
@@ -1694,6 +1691,15 @@ local function buildGeneral(page)
     end)
     newLine(page, 12)
     slider(page, "Customers in a row before closing", db, "afkThreshold", 2, 10, 1, 0.5)
+    newLine(page, 10)
+    -- shows whether portals are free now (ticked by hand or found by itself);
+    -- a click is a choice by hand (Shop.RunesFreeByHand)
+    local runes = setmetatable({}, {
+        __index = function() return ns.Shop.PortalsFree() end,
+        __newindex = function(_, _, on) ns.Shop.RunesFreeByHand(on) end,
+    })
+    runesBox = check(page, "My portals don't use runes", runes, "runesFree", 1,
+        "For portals a talent makes free. Ticked by itself when your portals cast with no rune in your bags, or a portal leaves your runes untouched, and unticked when one uses a rune. While it's ticked, portals cost nothing on the Stats tab and there are no rune warnings. With it off, nobody is invited once you're out of runes, and Wooty stops checking by itself.")
 
     local function markerChanged(previousKey, previous)
         if InCombatLockdown() then
@@ -1976,6 +1982,11 @@ end)
 -- Shows a tab, building it the first time and refreshing its values every time.
 -- A page whose stale() says its layout is out of date is built again.
 -- keepScroll: stay where the page was scrolled to (a change made on the page itself).
+-- Portals found free (or not) while the window is open: redraw that one box.
+function Options.RefreshRunes()
+    if runesBox then runesBox.Refresh() end
+end
+
 function Options.Select(name, keepScroll)
     if ns.customerMode and name ~= "tour" then return ns.Customer.Settings() end
     if not window then
