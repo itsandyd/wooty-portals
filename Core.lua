@@ -2,13 +2,17 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.3.0"
+ns.VERSION = "2.3.1"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.3.1",
+        "Right-clicking a mage on the leaderboard no longer hides them, and anyone you hid comes back.",
+    },
     {
         version = "2.3.0",
         { mage = "A fresh look: the bar and settings now match Wooty Enchanting's clean style, in Portals blue.",
@@ -45,10 +49,10 @@ ns.NEWS_HISTORY = {
     {
         version = "2.2.0",
         { mage = {
-            text = "The leaderboard now fills in mages you haven't been online with. When someone asks for the board, sharing mages pass on a few of the latest rows they saw themselves in the last week. Your own row can be passed on the same way, only to Wooty players on your realm and faction; nothing new about you is shared. Grey rows came from another player: hover to see who passed them on, or right-click to hide that mage. Turning off Share my numbers in Settings › Stats also asks others to drop your row.",
+            text = "The leaderboard now fills in mages you haven't been online with. When someone asks for the board, sharing mages pass on a few of the latest rows they saw themselves in the last week. Your own row can be passed on the same way, only to Wooty players on your realm and faction; nothing new about you is shared. Grey rows came from another player: hover to see who passed them on. Turning off Share my numbers in Settings › Stats also asks others to drop your row.",
             button = "Sharing settings", open = function() ns.Options.Toggle("stats") end,
           },
-          customer = "The leaderboard now shows mages who were online while you weren't. Sharing mages pass on the latest rows they saw in the last week. Grey rows came from another player: hover to see who passed them on, or right-click to hide that mage." },
+          customer = "The leaderboard now shows mages who were online while you weren't. Sharing mages pass on the latest rows they saw in the last week. Grey rows came from another player: hover to see who passed them on." },
         { mage = "Wooty no longer invites food and water buyers who ask for a level you can't make yet; it shows a note instead." },
         "Wooty has its own icon: a W stepping out of a portal. You'll see it on the minimap button, in the game's add-on list and on Wooty's windows.",
         { mage = "Ideas from Khromium: every change below started as an idea from Khromium, a Wooty mage. Thank you!",

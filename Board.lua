@@ -108,9 +108,12 @@ local function initialize()
     local scopeRealm = realm == "" and T.UnnamedRealmScope() or realm
     local scope = scopeRealm .. "/" .. faction
     if not board.cache or board.cache.scope ~= scope then
-        board.cache = { scope = scope, rows = {}, hidden = {} }
+        board.cache = { scope = scope, rows = {} }
     end
     cache = board.cache
+    -- 2.3.1: mages can no longer be hidden. Anyone hidden before comes back
+    -- as soon as their rows arrive. The empty list stays for older versions.
+    cache.hidden = {}
     -- relayed: rows passed on by others; withdrawn: who we heard turn sharing
     -- off, and when; passed: withdrawals passed on by others.
     cache.relayed, cache.withdrawn, cache.passed = cache.relayed or {}, cache.withdrawn or {}, cache.passed or {}
@@ -543,7 +546,6 @@ T.On("R", function(row, sender)
     if not localPeer(sender) then return T.RejectBoardRow("realm") end
     local key, stamp = T.Key(sender), now()
     local week = weekAt(stamp)
-    if cache.hidden[key] then return T.RejectBoardRow("hidden") end
     if row.week ~= week then return T.RejectBoardRow("week") end
     if not plausible(row, stamp) then return T.RejectBoardRow("totals") end
     local count, oldest = prune(stamp)
@@ -634,7 +636,7 @@ end)
 
 -- Relays (V rows, Z withdrawals). Anyone can claim anything about a mage who
 -- isn't here, so: only by whisper, only just after our own request, a few
--- per relayer; never about us, the relayer itself, or a hidden or blocked
+-- per relayer; never about us, the relayer itself, or a blocked
 -- mage; never older than what we heard first-hand (direct rows win, and
 -- totals we saw can't go down); shown grey with the relayer's name.
 local function rejectRelay(why) T.RejectBoardRow("relay-" .. why) end
@@ -643,13 +645,12 @@ local function relayGate(data, sender)
     if not cache then return nil, "uninitialized" end
     if not localPeer(sender) then return nil, "realm" end
     local via = T.Key(sender)
-    if cache.hidden[via] then return nil, "hidden" end
     if not askedAt or GetTime() - askedAt > 120 then return nil, "unasked" end
     relayCounts[via] = (relayCounts[via] or 0) + 1
     if relayCounts[via] > RELAY_BUNDLE + 2 then return nil, "rate" end
     local key = T.Key(data.subject)
     if not key or not localPeer(data.subject) or key == via or key == T.Key(T.UnitIdentity("player"))
-        or cache.hidden[key] or ns.Shop.IsBlocked(data.subject) then return nil, "subject" end
+        or ns.Shop.IsBlocked(data.subject) then return nil, "subject" end
     local stamp = now()
     if data.seen > stamp + 60 then return nil, "age" end
     return key, nil, via, stamp
@@ -896,22 +897,6 @@ function Board.ChannelReady()
     end)
 end
 
--- Hiding a mage also drops every row they passed on, and ignores their relays.
-function Board.Hide(name)
-    local key = T.Key(name)
-    if cache and key and (cache.rows[key] or cache.relayed[key]) then
-        cache.hidden[key], cache.rows[key], cache.relayed[key] = true, nil, nil
-        for k, row in pairs(cache.relayed) do
-            if row.viaKey == key then cache.relayed[k] = nil end
-        end
-        for k, gone in pairs(cache.passed) do
-            if gone.viaKey == key then cache.passed[k] = nil end
-        end
-        for _, row in pairs(cache.rows) do
-            if row.withdrawn and row.withdrawn.viaKey == key then row.withdrawn = nil end
-        end
-    end
-end
 
 function Board.Rows(field, ascending, period)
     local list = {}

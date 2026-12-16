@@ -1029,7 +1029,7 @@ local function buildBoard(page, closeBoard)
         refresh()
     end)
     newLine(page)
-    note(page, "Weeks start Monday at 00:00 UTC. Select a heading to sort. Hover for exact amounts or right-click a mage to hide them. Grey rows were passed on by another Wooty player.", true)
+    note(page, "Weeks start Monday at 00:00 UTC. Select a heading to sort. Hover for exact amounts. Grey rows were passed on by another Wooty player.", true)
 
     local columns = {
         { "#", "rank", .07 }, { "Mage", "name", .24 }, { "Week gold", "weekCopper", .15 },
@@ -1120,14 +1120,6 @@ local function buildBoard(page, closeBoard)
     local function makeRow(i)
         local row = CreateFrame("Button", nil, rowHolder)
         row.labels = cells(row)
-        row:RegisterForClicks("RightButtonUp")
-        row:SetScript("OnClick", function(_, which)
-            if which == "RightButton" and row.mage and not row.mage.self then
-                ns.Board.Hide(row.mage.name)
-                GameTooltip:Hide()
-                refresh()
-            end
-        end)
         tooltip(row, function(tip)
             local mage = row.mage
             if not mage then return end
