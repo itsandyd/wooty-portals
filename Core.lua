@@ -2,13 +2,20 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.2.3"
+ns.VERSION = "2.2.4"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.2.4",
+        { mage = {
+            text = "Wooty re-invites buyers who were busy much sooner and no longer ignores them for 10 minutes, so you win more customers from other mages. The 'leave your group' whisper now goes only to people who whisper you, and is friendlier. Wooty also notices 'anyone selling ports?' as a request.",
+            button = "Targeting settings", open = function() ns.Options.Toggle("targeting") end,
+          } },
+    },
     {
         version = "2.2.3",
         { mage = {
@@ -322,8 +329,8 @@ local DEFAULTS = {
     via = { invite = "party", inviteOpen = "party", inviteClosing = "party", inviteNoDest = "party",
             wrongCity = "party", stock = "party", promo = "party", tip = "party", recruit = "party",
             noTip = "party", farewell = "party", unpaid = "whisper" },
-    busyPublic = true, -- the "leave your group" whisper also goes to buyers who asked in public chat (1.1.8)
-    busyInvites = 2, -- invites to a buyer already in a group, the first included (1 to 5; Shop.BusyInvites)
+    busyPublic = false, -- the "leave your group" whisper also goes to buyers who asked in public chat (1.1.8; off from 2.2.4)
+    busyInvites = 3, -- invites to a buyer already in a group, the first included (1 to 5; Shop.BusyInvites; 2 before 2.2.4)
     stripRealm = true,
     sound = true,
     alertSound = "wooty", -- which of ns.SOUNDS plays for invites and joins
@@ -368,7 +375,7 @@ local DEFAULTS = {
         farewell = "Thanks for riding Wooty Portals, safe travels!",
         unpaid = "Hope the trip went well, %name%! If you can spare a few silver for the portal, tips are always appreciated.",
         wrongCity = "Heads up: I'm in %location%, so I can only open portals from here.",
-        busy = "You're in a group already. Leave it and I'll invite you again.",
+        busy = "No worries if you found a mage! If not, leave your group and I'll invite you again.",
         queued = "My party's full right now. You're next in line, I'll invite you as soon as a spot opens.",
         stock = "I also have %stock% if you need any. Pay what you like, just ask!",
         order = "Sure! I have %stock%. I'm in %location%, trade me when you're here.",
@@ -464,6 +471,16 @@ function ns.InitDB()
             ns.db.messages.recruit = DEFAULTS.messages.recruit
         end
         ns.db.recruitTextMigrated = true
+    end
+    -- 2.2.4: busy buyers are tried more often and told less. Saved settings still
+    -- on the old defaults move to the new ones once; a changed one stays as set.
+    if not ns.db.busyDefaults224 then
+        if ns.db.busyInvites == 2 then ns.db.busyInvites = DEFAULTS.busyInvites end
+        if ns.db.busyPublic == true then ns.db.busyPublic = DEFAULTS.busyPublic end
+        if ns.db.messages.busy == "You're in a group already. Leave it and I'll invite you again." then
+            ns.db.messages.busy = DEFAULTS.messages.busy
+        end
+        ns.db.busyDefaults224 = true
     end
     -- "already open" was split into an open line and a closing-soon line
     if ns.db.messages.inviteOpen == "Wooty woot! Your portal to %destination% is already open with about %seconds% seconds left, so hurry over. I'm in %location%!" then

@@ -530,9 +530,9 @@ local function buildTargeting(page)
     slider(page, "Seconds to wait after a no or no-show", db, "declineCooldown", 0, 1800, 30, 0.5)
     note(page, "After someone declines or never answers an invite, or joins from another city and leaves, they aren't invited again for this long. Someone still in another city doesn't count toward Customers at once, and nobody is removed from your party for it.", true)
     slider(page, "Invites to someone already in a group", db, "busyInvites", 1, 5, 1, 0.5)
-    note(page, "Counts the first invite, so 1 never invites them again. The next ones go 30 seconds apart, or at once when they whisper you or invite you. If they're still in a group after the last one, they wait out the no-show time above.", true)
+    note(page, "Counts the first invite, so 1 never invites them again. The next one goes 5 seconds after the game says they're in a group, then every 10 seconds, or at once when they ask again, whisper you or invite you. If they're still in a group after the last one, Wooty stops, but invites them again if they ask again.", true)
     check(page, "Also tell buyers from Trade, General and LFG that they're in a group", db, "busyPublic", 1,
-        "Someone who whispered you is always told once to leave their group (Settings > Messages). With this on, so is someone who asked in public chat, so they know why your invite bounced. On by default.")
+        "Someone who whispered you is always told once to leave their group (Settings > Messages). With this on, so is someone who asked in public chat, so they know why your invite bounced. Off by default (on before 2.2.4).")
 
     heading(page, "Your keywords")
     note(page, "Words Wooty should also understand, comma separated, on top of the ones it knows. Single words or phrases, two letters or more. Check a line with |cff69ccf0/wooty test <message>|r.", true)

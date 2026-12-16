@@ -20,6 +20,10 @@ local STRONG_INTENT = set { "wtb", "lf", "lfm", "need", "needs", "looking", "buy
 local SOFT_INTENT = set { "anyone", "any", "can", "could", "pls", "plz", "please", "tip", "tipping", "someone",
                           "somebody", "?" }
 local SELLER = set { "wts", "selling", "lfw", "offering", "sell" }
+-- someone asking whether anyone sells is buying (2.2.4): "anyone selling ports?",
+-- "who sells ports", "is anyone here selling a port to uc", "any mages in org
+-- selling ports?" (asksWhoSells, below).
+local SELL_ASKED = set { "selling", "sell", "sells" }
 local SELLER_PHRASES = { "tips appreciated", "tips welcome", "portals open", "portal open", "ports open",
                          "portal service", "port service", "free port", "opening portal", "pst for",
                          "whisper for", "open for business" }
@@ -317,11 +321,222 @@ end
 
 local pickupHeader = "^%s*lf mage pickup %(liminal passage%)"
 
+
 local function visibleText(message)
     if message:find("|", 1, true) then
         return (message:gsub("|H[^|]*|h", ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|[hr]", ""))
     end
     return message
+end
+
+-- How many of the line's "sell" and "selling" ask who sells (2.2.4); whether
+-- any sell word does; whether the line answers itself; and whether a portal
+-- word is in it outside item links. Each part of the line between punctuation
+-- is read on its own. A part counts when it opens with who is asked (after at
+-- most two openers: hi, is there, can, could), or opens with a buy word and
+-- asks later ("wtb port to uc anyone selling"); then at most three words such
+-- as here, still, mages or a city ("in org"), then the sell word. "selling
+-- ports", "i sell ports", "a mage who sells ports, pst" and "Ports anyone!
+-- Selling portals" still sell, and so does a line that answers itself: "who's
+-- selling ports? I am!", "Me! 1g each", "This guy! PST". Only read with a
+-- portal word outside item links (Match.Parse), and not for the reagent
+-- ("anyone selling Rune of Portals?"): food and water lines, rune lines and
+-- other items ("[Portals Deck]") are as before.
+local SELL_LEAD = set { "hi", "hey", "hello", "yo", "so", "is", "are", "does", "do", "also", "and", "or", "ok", "um",
+                        "there", "can", "could", "would", "will" }
+local SELL_QUESTION = set { "is", "are", "there", "does", "do", "can", "could", "would", "will" }
+local SELL_BUY = set { "wtb", "lf", "lfm", "need", "needs", "looking", "buying", "buy", "ltb", "want" }
+-- A reply after the question that opens with who answers ("me", "i", "im",
+-- "this guy"...) is read with the rest of the line, in this order: a buy word
+-- makes it a buyer's ("i can tip 1g", "im looking for a port", "me 2 uc pls");
+-- a price makes it a seller's ("me 1g each", "me @ org bank, 2 gold each");
+-- a city after "to" or where they are makes it a buyer's ("me to uc", "i am in
+-- org"); otherwise it answers the question ("I am!", "This guy! PST", "me
+-- ports to all cities"): a seller.
+local SELF_FIRST = set { "me", "i", "im", "we", "this", "your", "ur", "yours", "right", "mine", "here" }
+local SELF_ANSWER = set { "me", "me here", "me too", "me me", "me pst", "me w", "me whisper", "i am", "i do", "i sell",
+                          "i can", "i will", "im selling", "i sell them", "we do", "we are", "we sell", "this guy",
+                          "right here", "yours truly", "mine", "here", "me i do", "i am selling", "i do sell" }
+local SELF_OPENS = { "im your ", "i am your ", "your mage", "ur mage", "this guy ", "me ", "i do ", "i am ", "im ",
+                     "we do ", "we are ", "i sell ", "we sell ", "im selling ", "i am selling ", "right here ",
+                     "yours truly " }
+local SELF_BUY = set { "need", "needs", "want", "wanna", "tip", "tipping", "pay", "paying", "wtb", "buy", "buying",
+                       "looking", "lf", "pls", "plz", "please", "inv", "invite", "have", "got", "give", "trying",
+                       "waiting", "going", "headed", "heading" }
+local SELF_PRICE = set { "gold", "silver", "each", "ea", "per" }
+local SELF_WHERE = set { "in", "at", "@", "from", "near", "by", "outside", "inside", "infront", "behind", "around" }
+local SELF_REACH = set { "pst", "whisper", "pm", "msg", "hmu", "wisp", "w" }
+local SELF_MAYBE = set { "me", "me too", "me me" } -- a buyer might say these too: read on with the rest
+local SELF_CONTACT = set { "pst", "w", "whisper", "msg", "pm", "hmu", "wisp", "me", "for", "inv", "invite" }
+-- true when words (the reply and the rest of the line) answer "who sells?" as the seller
+local function selfAnswer(words)
+    for index, word in ipairs(words) do -- "tip what you like", "pay what you want": a seller's terms
+        local nextWord = words[index + 1]
+        if (word == "tip" or word == "tips" or word == "pay") and (nextWord == "what" or nextWord == "whatever")
+            and words[index - 1] ~= "can" and words[index - 1] ~= "will" then
+            return true
+        end
+    end
+    local contact = false -- "/w me for inv", "whisper inv", "pm me inv": how to reach the seller
+    for index, word in ipairs(words) do
+        local before, twoBack = words[index - 1], words[index - 2]
+        if (word == "inv" or word == "invite") and (before == "for" or (before ~= "me" and SELF_CONTACT[before])
+            or ((before == "an" or before == "a") and twoBack == "for") -- "/w me for an invite"
+            or (before == "me" and twoBack ~= "me" and SELF_CONTACT[twoBack])) then
+            contact = true
+        elseif (word == "please" or word == "pls" or word == "plz") and SELF_REACH[words[index + 1]] then
+            -- "please whisper me": either's words; decided after where they are (below)
+        elseif ((word == "tip" or word == "tips") and (before == "for" or (before == "a" and twoBack == "for")))
+            or ((word == "need" or word == "want") and (before == "you" or before == "u")) then
+            contact = true -- "any city for a tip", "/w me if you need one": the seller's terms
+        elseif SELF_BUY[word] then
+            return false
+        end
+    end
+    for _, word in ipairs(words) do
+        if SELF_PRICE[word] or word:match("^%d+[gs]$") then return true end
+    end
+    if contact then return true end -- "Me! @ Org bank, /w inv"
+    for index, word in ipairs(words) do -- "Me! @ Org bank, all cities": what they offer
+        local nextWord = words[index + 1]
+        if (word == "all" or word == "every" or word == "any") and nextWord
+            and (nextWord:match("^cit") or nextWord:match("^capital")) then
+            return true
+        end
+    end
+    for index, word in ipairs(words) do -- "me to uc": where they're going, a buyer ("ports to uc" is an offer)
+        if (word == "to" or word == "2") and words[index + 1] and ALIASES[words[index + 1]]
+            and not SERVICE[words[index - 1]] then
+            return false
+        end
+    end
+    -- "I'm outside the AH, PST", "im at org bank": a buyer saying where they are
+    local first = (words[1] == "i" and words[2] == "am" or words[1] == "we" and words[2] == "are") and 3
+        or (words[1] == "im" and 2)
+    while first and (words[first] == "right" or words[first] == "just" or words[first] == "standing"
+        or words[first] == "currently" or words[first] == "still" or words[first] == "stuck") do
+        first = first + 1 -- "im right outside the ah", "im just by the bank"
+    end
+    if first and words[first] and (SELF_WHERE[words[first]] or ALIASES[words[first]] or words[first] == "next"
+        or (words[first] == "on" and words[first + 1] and (words[first + 1] == "top" or words[first + 1] == "the"
+            or words[first + 1] == "bank" or ALIASES[words[first + 1]]))) then -- "im on top of the bank", "im on the bank"
+        return false
+    end
+    for _, word in ipairs(words) do -- "Me! @ Org bank, PST": how to reach them, a seller
+        if SELF_REACH[word] then return true end
+    end
+    for index, word in ipairs(words) do
+        local after = words[index + 1]
+        if SELF_WHERE[word] or (word == "im" and after and ALIASES[after]) then -- "im org": where they are
+            return false
+        end
+    end
+    local last = #words -- "right here, pst": contact words after the answer change nothing
+    while last > 1 and SELF_CONTACT[words[last]] do last = last - 1 end
+    local joined = table.concat(words, " ", 1, last)
+    if SELF_ANSWER[joined] then return true end
+    for _, opening in ipairs(SELF_OPENS) do
+        if (joined .. " "):sub(1, #opening) == opening then return true end
+    end
+    return false
+end
+local SELL_WHO = set { "anyone", "any1", "anybody", "someone", "somebody", "who", "whos", "u", "you", "any" }
+local SELL_BETWEEN = set { "here", "still", "else", "is", "are", "mage", "mages", "currently", "around", "atm", "rn",
+                           "in", "at", "@", "now", "today", "on", "out", "there", "can", "could", "who", "that", "to",
+                           "able", "willing", "please", "pls", "plz", "want", "wanna",
+                           "know", "knows", "a", "whos", "any", "someone", "somebody", "anybody", "anyone",
+                           "of", "near", "outside", "the", "bank", "ah", "auction", "house", "looking", "by", "online", "be", "available", "if", "theres" }
+-- the sell word asked about from words[at] (an asker), or nil: "any mages in org
+-- still selling", "any mages in thunder bluff selling"
+local SELL_PLACE = set { "in", "at", "@", "near", "outside", "inside", "from", "by", "around" }
+local function sellAfter(words, at)
+    local j, units = at + 1, 0
+    while units < 5 and words[j] do -- up to five words between, a two-word place counting as one
+        local free = words[j] == "know" or words[j] == "knows" or words[j] == "if" or words[j] == "of"
+        if SELL_PLACE[words[j]] and words[j + 1] and ALIASES[words[j + 1]] then
+            j = j + 2 -- "in org", "near uc": one
+        elseif SELL_PLACE[words[j]] and words[j + 1] == "the" and words[j + 2] and ALIASES[words[j + 2]] then
+            j = j + 3 -- "near the org bank"
+        elseif words[j + 1] and ALIASES[words[j] .. " " .. words[j + 1]] then
+            j = j + 2
+        elseif SELL_BETWEEN[words[j]] or (ALIASES[words[j]] and not SELL_ASKED[words[j]]) then
+            j = j + 1
+        else
+            break
+        end
+        if not free then units = units + 1 end -- "know if", "know of": part of asking
+    end
+    return SELL_ASKED[words[j]] and words[j] or nil
+end
+local function asksWhoSells(message)
+    local asked, any, answered, service = 0, false, false, false
+    local raw = message:gsub("|Hitem:[^|]*|h%[[^%]]*%]|h", " ") -- item links: their names say nothing here
+    local text = visibleText(raw):lower():gsub("'", ""):gsub("@", " @ "):gsub("%s+%-+%s+", ". ") -- " - " ends a part
+    if text:find("rune of portal", 1, true) or text:find("runes of portal", 1, true) or text:find("portal rune", 1, true) then
+        return 0, false, false, false -- the reagent, not a portal
+    end
+    local parts, replied = {}, false
+    for part in text:gmatch("[^%.!,;:|%(%)%[%]%?/]+") do
+        local words = {}
+        for word in part:gmatch("[%w@]+") do
+            words[#words + 1] = word
+            if SERVICE[word] then service = true end
+        end
+        if words[1] then parts[#parts + 1] = words end
+    end
+    for index, words in ipairs(parts) do
+        if any and not replied and SELF_FIRST[words[1]] then -- the first reply after the question decides
+            replied = true
+            local last = #words -- "I am!", "This guy!" on their own: an answer, whatever comes after
+            while last > 1 and SELF_CONTACT[words[last]] do last = last - 1 end
+            local alone = table.concat(words, " ", 1, last)
+            if SELF_ANSWER[alone] and not SELF_MAYBE[alone] then
+                answered = true
+            else
+                local rest = {}
+                for later = index, #parts do
+                    for _, word in ipairs(parts[later]) do rest[#rest + 1] = word end
+                end
+                answered = selfAnswer(rest)
+            end
+        end
+        local i = 1
+        while i <= 3 and SELL_LEAD[words[i]] do i = i + 1 end -- "hey is there", "hi can"
+        local question = i > 1 and SELL_QUESTION[words[i - 1]] -- "are there", "is there": a question opener
+        do -- "im in org anyone selling ports", "in thunder bluff anyone selling": where they are first
+            local at = (words[i] == "im" and i + 1) or (words[i] == "i" and words[i + 1] == "am" and i + 2) or i
+            if SELL_PLACE[words[at]] and words[at + 1] then
+                if words[at + 2] and ALIASES[words[at + 1] .. " " .. words[at + 2]] then
+                    i = at + 3
+                elseif ALIASES[words[at + 1]] then
+                    i = at + 2
+                end
+            end
+        end
+        local found
+        if SELL_WHO[words[i]] then
+            found = sellAfter(words, i)
+        elseif question and (words[i] == "mage" or words[i] == "mages") then
+            found = sellAfter(words, i) -- "are there mages selling ports?"
+        elseif question and words[i] == "a" and (words[i + 1] == "mage" or words[i + 1] == "mages") then
+            found = sellAfter(words, i + 1) -- "is there a mage selling ports?", not "a mage who sells ports"
+        elseif SELL_BUY[words[i]] or (SERVICE[words[i]] and (words[i + 1] == "to" or words[i + 1] == "2")
+                and words[i + 2] and ALIASES[words[i + 2]])
+            or (SERVICE[words[i]] and words[i + 1] and ALIASES[words[i + 1]]) -- "port uc anyone selling?"
+            or (words[i + 1] and SERVICE[words[i + 1]] and ALIASES[words[i]]) then -- "uc port anyone selling?"
+            -- "wtb port to uc anyone selling", "port to uc anyone selling?"
+            for k = i + 1, #words do
+                if words[k] == "work" then break end -- "looking for work, mage selling ports": an advert
+                found = (SELL_WHO[words[k]] or words[k] == "mage" or words[k] == "mages") and sellAfter(words, k)
+                if found then break end
+            end
+        end
+        if found then
+            any = true
+            if found ~= "sells" then asked = asked + 1 end
+        end
+    end
+    return asked, any, answered, service
 end
 
 -- Only return fields from the Wooty draft grammar. A lead needs both a
@@ -536,8 +751,36 @@ local function portalTypo(word)
     return false
 end
 
+local LANDMARK = { bank = true, ah = true, auction = true, inn = true, gate = true, gates = true, mailbox = true,
+                   flight = true, fp = true, zep = true, zeppelin = true, tower = true }
 function Match.Parse(message, close)
-    local words, text = tokenize(message or "")
+    -- "out of uc", "near the org bank", "around thunder bluff": where they are, as "from",
+    -- only with a known city straight after ("near Auction House", "around, uc port" stay) (2.2.4)
+    message = message or ""
+    for _, marker in ipairs({ "near", "outside", "by", "around" }) do
+        local ci = marker:gsub("%a", function(c) return "[" .. c:upper() .. c .. "]" end)
+        message = message:gsub("%f[%a]" .. ci .. "(%s+)(%a+)(%s+)(%a+)(%s*)(%a*)", function(gap, a, gap2, b, gap3, c)
+            if SERVICE[c:lower()] then return nil end -- "around thunder bluff port": where they're going
+            if ALIASES[(a .. " " .. b):lower()] or (a:lower() == "the" and ALIASES[b:lower()]) then
+                return "from" .. gap .. a .. gap2 .. b .. gap3 .. c
+            end
+        end):gsub("%f[%a]" .. ci .. "(%s+)(%a+)(%s*)(%a*)", function(gap, a, gap2, b)
+            -- a short name that is also a word ("if", "og") only before a landmark: "around IF bank", not "around if so"
+            local entry = ALIASES[a:lower()]
+            -- "around uc port": where they're going, not where they are
+            if entry and (not entry.weak or LANDMARK[b:lower()]) and not SERVICE[b:lower()] then
+                return "from" .. gap .. a .. gap2 .. b
+            end
+        end)
+    end
+    message = message:gsub("%f[%a][Oo][Uu][Tt]%s+[Oo][Ff](%s+[Tt][Hh][Ee]%s+%a+)", function(rest)
+        if ALIASES[rest:lower():gsub("^%s+the%s+", "")] then return "from" .. rest end -- "out of the undercity"
+    end):gsub("%f[%a]([Oo][Uu][Tt]%s+[Oo][Ff])(%s+)(%a+)(%s+)(%a+)", function(_, gap, a, gap2, b)
+        if ALIASES[(a .. " " .. b):lower()] then return "from" .. gap .. a .. gap2 .. b end
+    end):gsub("%f[%a]([Oo][Uu][Tt]%s+[Oo][Ff])(%s+)(%a+)", function(_, gap, a)
+        if ALIASES[a:lower()] then return "from" .. gap .. a end
+    end)
+    local words, text = tokenize(message)
     do -- portal typos read as "portal"; "porg" is "port org" (1.2.1)
         local fixed = {}
         for _, word in ipairs(words) do
@@ -583,7 +826,8 @@ function Match.Parse(message, close)
     end
     local plain = visibleText(message or "")
     local result = { words = #words, pickupOnly = plain:lower():find(pickupHeader) and true or nil }
-    local hasOriginMarker
+    local hasOriginMarker, sellWords = nil, 0
+    local askedSells, askedSell, answered, linkFreeService = asksWhoSells(message or "")
     for _, word in ipairs(words) do
         if explicitMarker[word] then hasOriginMarker = true end
         if SERVICE[word] then
@@ -595,7 +839,9 @@ function Match.Parse(message, close)
         elseif SOFT_INTENT[word] then
             result.intent = true
         end
-        if SELLER[word] then
+        if SELLER[word] and SELL_ASKED[word] then
+            sellWords = sellWords + 1 -- "sell", "selling": a seller's unless it asks who sells (below)
+        elseif SELLER[word] then
             result.seller = true
         end
         if CONTACT[word] then
@@ -606,9 +852,20 @@ function Match.Parse(message, close)
         end
     end
 
+    local buyWord = result.strongIntent -- one of their own, not asking who sells
+    if answered and (result.service or phraseService) then
+        result.seller = true -- "who sells ports? me! 1g each": they answer it themselves
+    elseif askedSell and (linkFreeService or phraseService
+            or (result.service and not (message or ""):find("|Hitem:", 1, true))) then -- a misspelt "portl" too
+        result.askSell, result.intent, result.strongIntent = true, true, true -- a buy word, not a seller's
+        if sellWords > askedSells then result.seller = true end -- "anyone selling ports? im selling water"
+    elseif sellWords > 0 then
+        result.seller = true -- "anyone selling water?" reads as before 2.2.4
+    end
     if hasOriginMarker then result.origin = explicitOrigin(plain) end
     for _, phrase in ipairs(SELLER_PHRASES) do
-        if text:find(phrase, 1, true) then
+        -- "anyone selling portal services?" asks; the phrase alone is an advert
+        if text:find(phrase, 1, true) and not (result.askSell and phrase:find("service", 1, true)) then
             result.advert = true
         end
     end
@@ -625,8 +882,9 @@ function Match.Parse(message, close)
         end
     end
     result.seller = result.seller or result.advert
-    -- "portal to UC, pst" with no buy word is an advert, not a request
-    if result.contact and result.service and not result.strongIntent then
+    -- "portal to UC, pst" with no buy word is an advert, not a request; asking
+    -- who sells is one ("anyone selling a port to uc? pst price")
+    if result.contact and result.service and not buyWord and not result.askSell then
         result.seller = true
     end
     for index, word in ipairs(words) do

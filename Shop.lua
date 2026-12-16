@@ -5,13 +5,14 @@ local Shop = {}
 ns.Shop = Shop
 
 local INVITE_EXPIRY = 120 -- seconds an unanswered invite stays alive
--- a buyer already in a group: invited again every BUSY_GAP seconds up to Shop.BusyInvites() in all; closed
--- after BUSY_FOR when those invites can't go out (no room, shop closed, blocked)
-local BUSY_FOR, BUSY_GAP = 150, 30
+-- a buyer already in a group: invited again 5 s (busyLine.BUSY_FIRST) after the first answer, then every
+-- BUSY_GAP seconds, up to Shop.BusyInvites() in all (2.2.4: was every 30 s); closed after BUSY_FOR
+-- when those invites can't go out (no room, shop closed, blocked)
+local BUSY_FOR, BUSY_GAP = 150, 10
 local UNPAID_WAIT = 5 -- seconds after going through before the no-tip whisper, so a settling tip comes first
 local BUSY_ANSWER = 3 -- seconds the game has to say "already in a group" again after a retry
 local ASK_FOR = 180 -- someone who asked for a portal this recently counts as a buyer when they invite you
-local WHISPER_RETRY = 5 -- a whisper from a buyer in a group invites them again at most this often
+local WHISPER_RETRY = 5 -- a new line from a buyer in a group invites them again at most this often
 local MANA_CLASSES = { MAGE = true, PRIEST = true, WARLOCK = true, DRUID = true, SHAMAN = true, PALADIN = true,
                        HUNTER = true }
 
@@ -157,7 +158,10 @@ function Shop.SetOpen(open)
         -- Switching to calls pauses intake. Outstanding customers still own their rows.
         if not ns.onCall then
             for name, ticket in pairs(ns.tickets) do
-                if not ticket.joined and not ticket.call and ticket.paid == 0 then ns.tickets[name] = nil end
+                if not ticket.joined and not ticket.call and ticket.paid == 0 then
+                    ns.tickets[name] = nil
+                    Shop.SettleBusyLine(ticket) -- no retry answer is coming for it now
+                end
             end
             for index = #ns.queue, 1, -1 do ns.queue[index] = nil end
             for name in pairs(ns.orders) do ns.orders[name] = nil end
@@ -334,11 +338,51 @@ local function tell(name, target, text, key, gap, msg)
     return false
 end
 
--- Someone who said no, never answered, stayed in another group, or left from
--- another city isn't invited again for db.declineCooldown seconds. Kept in
--- memory only, like recentInvites ([name] = time() of the last invite).
+-- Someone who said no, never answered, or left from another city isn't
+-- invited again for db.declineCooldown seconds. Someone who was only in
+-- another group never said no, so isn't held off (2.2.4). Kept in memory only,
+-- like recentInvites ([name] = time() of the last invite).
 ns.heldOff = {}
 ns.recentInvites = {}
+-- [name] = the recentInvites time when their ticket closed still in a group:
+-- while that is still their last invite, asking again waits only WHISPER_RETRY
+-- seconds, not db.inviteCooldown (2.2.4)
+ns.busyClosed = {}
+-- [name] = time() of the last invite tried, sent or not: new lines from a buyer
+-- in a group try again at most every WHISPER_RETRY seconds, even when the game
+-- refuses the invites (2.2.4)
+ns.lastTry = {}
+-- busyLine.sentTo[peerKey] = { at = GetTime(), retry = true for an invite again on a
+-- ticket that has had "already in a group", pending = its answer still to come,
+-- answered = GetTime() it came }: the game's own "X is already in a group."
+-- answering a retry is hidden (Shop.HideBusyLine), so chat shows it once per
+-- ticket (2.2.4); a new ticket's first answer shows, and so does the game's
+-- answer to anything else, such as an invite by hand.
+-- The 2.2.4 busy helpers share one local: Lua allows 200 in this file's main
+-- chunk and it is close. BUSY_FIRST: seconds after the first "already in a
+-- group" before the first retry; QUIET_FOR: seconds after a retry that its
+-- answer, late ones too, is hidden.
+local busyLine = { sentTo = {}, BUSY_FIRST = 5, QUIET_FOR = 30 }
+function busyLine.answered(ticket)
+    local entry = busyLine.sentTo[peerKey(ticket.fullName or ticket.name)]
+    if entry and entry.pending then entry.pending, entry.answered = false, GetTime() end
+end
+-- Told once per ticket why the invites bounce: a whisperer (or a public asker
+-- once they whisper, 2.2.4) always; someone who asked in Trade, General, LFG
+-- and the like when that's ticked (off by default from 2.2.4)
+function busyLine.tell(ticket)
+    if ticket.busy and not ticket.busy.told and ns.db.send.busy and not Shop.IsBlocked(ticket.name)
+        and (ticket.src == "WHISPER" or ticket.whispered or ns.db.busyPublic) then
+        ticket.busy.told = true
+        pcall(tell, ticket.name, ticket.fullName or ticket.name, ns.Format(ns.db.messages.busy, { name = ticket.name }))
+    end
+end
+-- the ticket ended or they joined: no retry answer is coming any more
+function busyLine.settled(ticket)
+    local entry = busyLine.sentTo[peerKey(ticket.fullName or ticket.name)]
+    if entry then entry.pending = false end
+end
+Shop.SettleBusyLine = busyLine.settled -- for closing the shop, above this local
 -- Every portal request seen, by name: { name, fullName, class, dest, src,
 -- message, at = time() }, so a buyer who then invites you can be invited
 -- instead with what they asked for. Older than ASK_FOR is ignored and pruned.
@@ -350,6 +394,21 @@ end
 function Shop.HeldOff(name)
     local since = ns.heldOff[historyKey(name)]
     return since ~= nil and time() - since < (ns.db.declineCooldown or 0)
+end
+
+-- An invite went to them too recently to send another for a new request:
+-- db.inviteCooldown, or WHISPER_RETRY after a ticket that closed in a group.
+function busyLine.invitedRecently(history)
+    local tried = ns.lastTry[history]
+    if ns.busyClosed[history] and tried and time() - tried < WHISPER_RETRY then
+        return true -- after a busy close, any try counts for the 5 s, refused or turned around
+    end
+    local last = ns.recentInvites[history]
+    if not last then return false end
+    if ns.busyClosed[history] == last then
+        return time() - last < WHISPER_RETRY
+    end
+    return time() - last < ns.db.inviteCooldown
 end
 
 function Shop.CountNoShow(ticket)
@@ -375,9 +434,13 @@ function Shop.CloseTicket(ticket, reason)
     end
     local awaitingArrival = ticket.call and ns.MageCalls.TicketClosed(ticket, reason)
     ns.tickets[ticket.name] = nil
+    busyLine.settled(ticket)
 
-    if reason == "expired" or reason == "declined" or reason == "busy" or (reason == "left" and ticket.otherCity) then
+    if reason == "expired" or reason == "declined" or (reason == "left" and ticket.otherCity) then
         Shop.HoldOff(ticket.fullName or ticket.name)
+    elseif reason == "busy" then -- never said no: invited again when they ask again (2.2.4)
+        local history = historyKey(ticket.fullName or ticket.name)
+        ns.busyClosed[history] = ns.recentInvites[history]
     end
     if not awaitingArrival then Shop.CountNoShow(ticket) end
     if reason == "expired" then
@@ -669,6 +732,7 @@ local function invite(entry, again)
     if ns.db.stripRealm and not needsRealmSuffix(address) then
         recipient = entry.src == "CALL" and actionName(address) or shortName(address)
     end
+    ns.lastTry[key] = time()
     if not ns.Guarded(ns.Invite, recipient) then
         ns.recentInvites[key] = lastInvite
         if ticket then
@@ -679,8 +743,11 @@ local function invite(entry, again)
         return nil
     end
     if not again then
+        busyLine.sentTo[peerKey(address)] = { at = GetTime() } -- a new ticket: its first "already in a group" shows
+        ns.busyClosed[key] = nil -- an ordinary invite now: the usual cooldowns again
         Shop.NewTicket(entry.name, { fullName = entry.fullName, class = entry.class, dest = entry.dest,
-                                     src = entry.src, message = entry.message, order = entry.order })
+                                     src = entry.src, message = entry.message, order = entry.order,
+                                     whispered = entry.whispered })
         ns.tickets[entry.name].invites = 1
         if entry.queued then entry.movedTo = ns.tickets[entry.name] end
     end
@@ -700,11 +767,11 @@ function Shop.InviteCall(call)
     return invite({ name = rowName(call.sender, call.name), fullName = call.sender, dest = call.destination, src = "CALL" })
 end
 
--- Invites in all to a buyer already in a group, the first one included: Settings, 1 to 5 (2 for anything else).
+-- Invites in all to a buyer already in a group, the first one included: Settings, 1 to 5 (3 for anything else).
 function Shop.BusyInvites()
     local n = tonumber(ns.db.busyInvites)
     if not n or n ~= n then
-        return 2
+        return 3
     end
     return math.max(1, math.min(5, math.floor(n)))
 end
@@ -727,6 +794,10 @@ local function retry(ticket, now)
         ticket.invitedAt = now -- a fresh invite, with its own 2 minutes
     end
     if invite(ticket, true) then
+        if ticket.busy then -- the next timed try counts from this one, a turned-around invite too
+            ticket.busy.nextTry = now + BUSY_GAP
+            busyLine.sentTo[peerKey(ticket.fullName or ticket.name)] = { at = GetTime(), retry = true, pending = true }
+        end
         return true
     end
     if busy then
@@ -751,23 +822,19 @@ local function inGroup(ticket)
         return
     end
     if ticket.busy then -- a retry got the same answer: still in a group
-        ticket.busy.on, ticket.busy.tried = true, nil
+        ticket.busy.on, ticket.busy.tried, ticket.busy.answered = true, nil, time()
     else
         local now = time()
-        ticket.busy = { since = now, nextTry = now + BUSY_GAP, on = true }
+        ticket.busy = { since = now, nextTry = now + busyLine.BUSY_FIRST, on = true, answered = now }
         ns.Print(ticket.name .. " is already in a group. Will invite them " .. left
             .. (left == 1 and " more time." or " more times."))
-        -- a whisperer always; someone who asked in Trade, General, LFG and the like
-        -- too unless that's turned off, or they'd never learn why the invite bounced
-        if ns.db.send.busy and (ticket.src == "WHISPER" or ns.db.busyPublic) then
-            pcall(tell, ticket.name, ticket.fullName or ticket.name, ns.Format(ns.db.messages.busy, { name = ticket.name }))
-        end
     end
+    busyLine.tell(ticket)
     refreshUI()
 end
 
 -- Every second for a buyer known to be in a group; true if anything changed.
--- After BUSY_FOR seconds (their retries couldn't go out) it closes as busy, which holds them off.
+-- After BUSY_FOR seconds (their retries couldn't go out) it closes as busy; asking again invites them again.
 local function busyTick(ticket, now)
     local busy = ticket.busy
     if busy.tried and now - busy.tried >= BUSY_ANSWER then
@@ -775,13 +842,14 @@ local function busyTick(ticket, now)
         ticket.invitedAt = busy.tried
         busy.on, busy.tried = false, nil
         return true
-    elseif now - busy.since >= BUSY_FOR then
+    elseif now - busy.since >= BUSY_FOR and not busy.tried then -- a retry's answer still to come waits for it
         Shop.CloseTicket(ticket, "busy")
         return true
     elseif now >= busy.nextTry then
         busy.nextTry = now + BUSY_GAP
         local room, code = roomForTicket(ticket)
         if room and shopIntake() and not Shop.IsBlocked(ticket.name) and canRetry(ticket) then
+            Shop.DeclineTheirInvite(ticket.fullName or ticket.name) -- left up while an answer was due
             retry(ticket, now)
         elseif code == "norunes" then
             runesOut(ticket.name)
@@ -950,6 +1018,10 @@ local function declineInvite()
         pcall(StaticPopup_Hide, "PARTY_INVITE")
     end
 end
+-- their invite to you, still up, is declined before Wooty's timed retry (2.2.4)
+function Shop.DeclineTheirInvite(sender)
+    if ns.db.turnInvites and DeclineGroup and invitedByThem(sender) then declineInvite() end
+end
 
 -- PARTY_INVITE_REQUEST. A buyer has a ticket, is on the waiting list, or asked
 -- for a portal in the last ASK_FOR seconds. Anyone else's invite (friends,
@@ -975,6 +1047,11 @@ function Shop.OnPartyInvite(sender)
     if asked then asked.name = name end -- a namesake may now occupy the old display name
     if (ticket and (ticket.joined or not canRetry(ticket))) or not (ticket or queued or asked) or Shop.IsBlocked(name) then
         return
+    end
+    local sent = ns.recentInvites[key] -- the last invite the game took (a refused one awaits no answer)
+    if ticket and ((ticket.busy and ticket.busy.tried) or (sent and time() - sent < BUSY_ANSWER
+        and not (ticket.busy and (ticket.busy.answered or 0) >= sent))) then
+        return -- an invite's answer is still due (2.2.4): theirs is left alone, as when out of invites
     end
     -- the same checks as their request: a ticket already holds its spot; with
     -- people waiting anyone else goes on the list (or keeps their place), and
@@ -1890,7 +1967,7 @@ local levelNotes = {} -- per buyer, the last out-of-reach note and when: each or
 local function inviteForOrder(name, sender, class, src, text, order, mage)
     local history = historyKey(sender)
     if not ns.db.inviteOrders or (class and ns.db.skipClasses[class] and mage ~= "buyer") or Shop.HeldOff(sender)
-        or (ns.recentInvites[history] and time() - ns.recentInvites[history] < ns.db.inviteCooldown) or ns.queue[1] then
+        or busyLine.invitedRecently(history) or ns.queue[1] then
         return nil
     end
     local room, code = Shop.RoomFor(0)
@@ -1988,6 +2065,25 @@ local function landingWhisper(key, text)
         and words:find("happy to tip you a liminal scroll", 1, true) ~= nil
 end
 
+-- A line from a buyer who already has a ticket that would be a request on its
+-- own: what the matcher would invite, judged by their class and level as known
+-- now (a line that doesn't say where they are counts, as their ticket already
+-- does); or, on a food and water ticket, a public order.
+function busyLine.askedAgain(ticket, parsed, src, name, sender, text, guid)
+    local class = senderClass(guid) or ticket.class
+    local level = class == "MAGE" and Shop.LevelOf(sender) or nil
+    local mage = ns.Match.MageVerdict(parsed, src, class, level)
+    if class and ns.db.skipClasses[class] and mage ~= "buyer" then
+        return false
+    end
+    local allow, code = ns.Match.Decide(parsed, src, environment(name, text, class, level))
+    if allow or code == "unknown_origin" then
+        return true
+    end
+    local order = ticket.forOrder and ns.db.inviteOrders and readOrder(text, src, false, code, class, mage)
+    return order and not orderOutOfReach(name, mergeOrder(ticket.order, order)) or false
+end
+
 function Shop.OnChat(event, text, sender, ...)
     local _, channelName, _, _, zoneChannelID, _, baseName, _, _, guid = ...
     local intake = shopIntake()
@@ -2057,10 +2153,18 @@ function Shop.OnChat(event, text, sender, ...)
             end
             takeOrder(ticket, order, src)
         end
-        -- a whisper from a buyer stuck in a group: they may have left it, so try
-        -- again now, unless an invite went to them in the last WHISPER_RETRY seconds or they've had them all
-        if src == "WHISPER" and ticket.busy and ticket.busy.on and roomForTicket(ticket) and not Shop.IsBlocked(name)
-            and time() - (ns.recentInvites[history] or 0) >= WHISPER_RETRY and canRetry(ticket) then
+        -- a whisper, or a new request in any chat (2.2.4), from a buyer stuck in a
+        -- group: they may have left it, so try again now, unless an invite went to
+        -- them in the last WHISPER_RETRY seconds or they've had them all
+        -- (tried too: an invite the game refused counts for the 5 s)
+        local busy = ticket.busy
+        if src == "WHISPER" then -- told why their invites bounce, too (2.2.4), now if they're already in a group
+            ticket.whispered = true
+            if busy and busy.on and canRetry(ticket) then busyLine.tell(ticket) end
+        end
+        if busy and busy.on and roomForTicket(ticket) and not Shop.IsBlocked(name)
+            and time() - math.max(ns.recentInvites[history] or 0, ns.lastTry[history] or 0) >= WHISPER_RETRY and canRetry(ticket)
+            and (src == "WHISPER" or busyLine.askedAgain(ticket, parsed, src, name, sender, text, guid)) then
             if ns.db.turnInvites and DeclineGroup and invitedByThem(sender) then
                 declineInvite() -- their own invite to you is still up (left alone earlier, e.g. no runes then)
             end
@@ -2124,7 +2228,10 @@ function Shop.OnChat(event, text, sender, ...)
 
     local behind -- there was room, but others are waiting: to the end of the list, which then invites its first
     if allow and src == "WHISPER" then -- a fresh whisper is a fresh ask: an earlier no or no-show is forgiven
-        ns.heldOff[history], ns.recentInvites[history] = nil, nil
+        ns.heldOff[history] = nil
+        if ns.busyClosed[history] ~= ns.recentInvites[history] then -- after a busy close the 5 s still applies
+            ns.recentInvites[history] = nil
+        end
     end
     if allow then
         if class and ns.db.skipClasses[class] and not entry.buyer then
@@ -2133,7 +2240,7 @@ function Shop.OnChat(event, text, sender, ...)
             -- in your group already: no invite goes out, so no cooldown, room or waiting list
         elseif Shop.HeldOff(sender) then
             allow, code, reason = false, "cooldown", "they said no or never came a few minutes ago"
-        elseif ns.recentInvites[history] and time() - ns.recentInvites[history] < ns.db.inviteCooldown then
+        elseif busyLine.invitedRecently(history) then
             allow, code, reason = false, "cooldown", "invited them a moment ago"
         else
             -- with people waiting, unanswered invites count as taken too, and a
@@ -2563,6 +2670,7 @@ local function pendingWelcome(ticket, now)
 end
 
 function onJoined(ticket, unit) -- declared at the top, for Shop.OnChat
+    busyLine.settled(ticket)
     ticket.joined = true
     ticket.joinedAt = time()
     ticket.busy = nil -- out of their old group after a retry: an ordinary customer from here
@@ -4466,6 +4574,8 @@ function handlers.PLAYER_LOGIN()
     ns.RefreshPortals()
     ns.UI.Build()
     C_Timer.NewTicker(1, onTick)
+    local addFilter = ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter or ChatFrame_AddMessageEventFilter
+    if type(addFilter) == "function" then pcall(addFilter, "CHAT_MSG_SYSTEM", Shop.HideBusyLine) end
     Channel.Schedule() -- the join; the question waits for the world (Channel.EnteringWorld)
     if ns.db.adRepeat then
         Shop.ListenForInput()
@@ -4535,6 +4645,33 @@ local function namePattern(format)
 end
 
 local INVITE_FAILED = { ERR_DECLINE_GROUP_S = "declined", ERR_ALREADY_IN_GROUP_S = "busy" }
+
+-- A chat filter on system lines: true hides the game's "X is already in a
+-- group." when it answers one of Wooty's retries to X (within QUIET_FOR s),
+-- so the line shows once per ticket, for the first invite (2.2.4). A name
+-- without a realm counts only when one player invited lately has it.
+function Shop.HideBusyLine(_, _, message)
+    if ns.IsSecret(message) or type(message) ~= "string" then return false end
+    local pattern = namePattern(ERR_ALREADY_IN_GROUP_S)
+    local who = pattern and message:match(pattern)
+    if not who then return false end
+    who = who:match("|h%[(.-)%]|h") or who
+    local now, sent = GetTime(), nil
+    if who:find("-", 1, true) then
+        sent = busyLine.sentTo[peerKey(who)]
+    else
+        local short = who:lower()
+        for key, entry in pairs(busyLine.sentTo) do
+            if now - entry.at <= busyLine.QUIET_FOR and shortName(key):lower() == short then
+                if sent then return false end -- two players invited lately share the name: can't tell
+                sent = entry
+            end
+        end
+    end
+    -- a retry whose answer is still to come, or this very line (other chat frames, either order)
+    return sent ~= nil and sent.retry == true and now - sent.at <= busyLine.QUIET_FOR
+        and (sent.pending or (sent.answered ~= nil and now - sent.answered <= 0.5))
+end
 function Shop.OnSystem(message)
     Shop.WhereSystem(message)
     if not next(ns.tickets) or ns.IsSecret(message) or type(message) ~= "string" then
@@ -4559,6 +4696,7 @@ function Shop.OnSystem(message)
             end
             if ticket and not ticket.joined then
                 if reason == "busy" then
+                    busyLine.answered(ticket) -- this line, in every chat frame, was the retry's answer
                     inGroup(ticket) -- kept and tried again, or closed after their last invite
                 else
                     Shop.CloseTicket(ticket, reason)
