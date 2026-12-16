@@ -12,7 +12,7 @@ local WIDTH, HEIGHT = 680, 560
 local SIDEBAR, TITLE, PAD = 156, 34, 18
 local PAGE_WIDTH = WIDTH - SIDEBAR - PAD * 2 - 8
 local FIELD = C.field
-local HOVER = { 0.16, 0.19, 0.25, 1 }
+local HOVER = UI.HOVER -- shared with the bar and dialogs (2.3.0)
 
 local window, scrollFrame
 local pages, navButtons = {}, {}
@@ -1847,9 +1847,16 @@ local function create()
     accent:SetPoint("TOPRIGHT")
     accent:SetHeight(2)
     accent:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 1)
+    -- the Wooty logo before the title (2.3.0, as in Wooty Enchanting and the dialogs)
+    local icon = titleBar:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(20, 20)
+    icon:SetPoint("LEFT", PAD - 4, -1)
+    icon:SetTexture(ns.ICON)
+    icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    window.icon = icon
     local title = text(titleBar, "GameFontNormalLarge")
-    title:SetPoint("LEFT", PAD - 2, -1)
-    title:SetText("|cff69ccf0Wooty|r |cffffffffPortals|r")
+    title:SetPoint("LEFT", icon, "RIGHT", 8, 0)
+    title:SetText(UI.TITLE)
     local version = text(titleBar, "GameFontHighlightSmall", C.dim[1], C.dim[2], C.dim[3])
     version:SetPoint("LEFT", title, "RIGHT", 8, -1)
     version:SetText("v" .. ns.VERSION)

@@ -2,13 +2,18 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.2.4"
+ns.VERSION = "2.3.0"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.3.0",
+        { mage = "A fresh look: the bar and settings now match Wooty Enchanting's clean style, in Portals blue.",
+          customer = "The tour window (/wooty tour) has a fresh look to match Wooty Enchanting: the Wooty logo now sits beside its title." },
+    },
     {
         version = "2.2.4",
         { mage = {

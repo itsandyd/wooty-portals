@@ -1,36 +1,91 @@
 -- UI.lua: the shop bar (open/closed switch, one button per portal, today's
 -- gold) and the customer list that hangs underneath it.
+-- 2.3.0: Wooty Enchanting's look in Portals blue. The bar has a header with
+-- the Wooty logo and title and its switches on the right; the customer list is
+-- its own panel with headings, inset rows with a gap between them, a hover
+-- highlight and the status as a coloured tag. Layout only: what every button
+-- does is unchanged.
 local ADDON, ns = ...
 local UI = {}
 ns.UI = UI
 
-local WIDTH = 264
-local HEADER = 26
+local WIDTH = 300 -- the bar's width at the default font; larger text widens it
+local MIN_WIDTH = 300
+local HEADER = 26 -- the header row and the state line under it, measured in reflowBar
+local TOP_H = 28 -- the header row: logo, title and the switches (2.3.0)
 local PORTAL = 34
 local PORTAL_H = 54 -- square icon/countdown plus a separate waiting-count band
-local ROW = 22
+local ROW = 24
 local HEAD_H = 16 -- the column headings over the customer list (2.2.0): Player / Going to / Status
-local SUPPLY_W, SUPPLY_H = 84, 18 -- the Food and Water buttons on the bar
+-- the customer list (2.3.0, Wooty Enchanting's): rows sit LIST_INSET in from
+-- the list's sides, under the headings, ROW_GAP apart; text sits TEXT_INSET
+-- into a row and a status tag pads its words by TAG_PAD
+local LIST_INSET, TEXT_INSET, TAG_PAD = 8, 8, 5
+-- Enchanting's spacing: headings LIST_TOP down, rows HEAD_GAP under them and
+-- ROW_GAP apart, LIST_BOTTOM under the last. Compact (a long list, a raid,
+-- that wouldn't fit below the bar otherwise): 2.2.3's metrics throughout,
+-- rows 1 apart with no extra padding and base-font buttons (setCompact)
+local LIST_TOP, HEAD_GAP, ROW_GAP, LIST_BOTTOM, compact = 4, 2, 3, 6, false
+local function setCompact(on)
+    compact = on
+    if on then
+        LIST_TOP, HEAD_GAP, ROW_GAP, LIST_BOTTOM = 0, 0, 1, 0
+    else
+        LIST_TOP, HEAD_GAP, ROW_GAP, LIST_BOTTOM = 4, 2, 3, 6
+    end
+end
+local SUPPLY_W, SUPPLY_H = 84, 20 -- the Food and Water buttons on the bar
 local FILL_W = 32 -- a row's food and water order button ("2 W+F"), left of the x
 local FLAT = "Interface\\Buttons\\WHITE8x8"
 local BACKDROP = { bgFile = FLAT, edgeFile = FLAT, edgeSize = 1 }
 
+-- Wooty Enchanting's palette roles in Portals blue (2.3.0). The neutrals are
+-- the ones both add-ons share; everything Enchanting draws in purple is drawn
+-- from Portals' blue accent (69ccf0, the mage class colour) here.
 local COLOR = {
-    bg = { 0.05, 0.06, 0.09, 0.92 },
-    panel = { 0.10, 0.12, 0.16, 1 },
-    field = { 0.03, 0.035, 0.05, 1 },
-    edge = { 0, 0, 0, 1 },
-    accent = { 0.41, 0.80, 0.94 },
-    open = { 0.20, 0.62, 0.30 },
+    bg = { 0.05, 0.06, 0.09, 0.92 }, -- 0d0f17: the bar, the list and dialogs
+    panel = { 0.10, 0.12, 0.16, 1 }, -- 1a1f29: rows, buttons, title bars
+    field = { 0.03, 0.035, 0.05, 1 }, -- 08090d: text boxes
+    edge = { 0, 0, 0, 1 }, -- the 1px edge on everything
+    accent = { 0.41, 0.80, 0.94 }, -- 69ccf0: Portals blue
+    hover = { 0.16, 0.19, 0.25, 1 }, -- 293040: a row or button under the mouse
+    thumb = { 0.29, 0.41, 0.50, 1 }, -- 4a6980: scroll thumbs
+    grip = { 0.56, 0.66, 0.73, 1 }, -- 8fa8ba: the line on a thumb
+    open = { 0.20, 0.62, 0.30 }, -- 339e4d: the shop open, an On call shift
     gold = { 1, 0.82, 0 },
     dim = { 0.6, 0.6, 0.6 },
 }
+UI.ACCENT_HEX = "69ccf0"
+UI.TITLE = "|cff69ccf0Wooty|r |cffffffffPortals|r"
+UI.HOVER = COLOR.hover
+
+-- Each status's colour on a row's tag: the words in it, the tag a dark
+-- shade of it with a mid edge (UI.TagColors), so the words stay readable.
+local STATUS = {
+    where = { 1, 0.5, 0.25 }, -- where? / asking...
+    waiting = { 0.7, 0.55, 1 }, -- on the waiting list
+    order = { 0.95, 0.95, 0.5 }, -- food and water only
+    gone = { 0.4, 1, 0.4 },
+    paid = { 1, 0.82, 0 }, -- tipped: the amount
+    busy = { 1, 0.65, 0.2 }, -- in someone else's group
+    invited = { 0.6, 0.6, 0.6 },
+    place = { 1, 0.5, 0.3 }, -- somewhere else: the zone
+    here = { 0.41, 0.80, 0.94 }, -- seen nearby: Portals blue
+    joined = { 0.9, 0.9, 0.9 },
+}
+UI.STATUS = STATUS
+local TAG_FILL, TAG_EDGE = 0.22, 0.55
+function UI.TagColors(r, g, b)
+    return { r * TAG_FILL, g * TAG_FILL, b * TAG_FILL, 1 }, { r * TAG_EDGE, g * TAG_EDGE, b * TAG_EDGE, 1 }
+end
 
 local bar, ticketFrame, nextButton
 local portalButtons = {} -- [cityKey] = button
 local rows = {}
 local applyNames -- the clickable names: see that section
 local reflowBar
+local layoutCalls -- the call rows' geometry: see the Refresh section
+local layoutOnce, listHeight, listRoom -- reflowBar's parts
 local layoutDirty, rowCount = true, 0
 local pendingTextLayout, pendingScale = false, false
 local pendingLayout = false
@@ -53,9 +108,16 @@ local function barAlpha()
     local alpha = tonumber(ns.db and ns.db.barAlpha) or COLOR.bg[4]
     return math.max(0.2, math.min(1, alpha))
 end
+-- A row shows as much as barAlpha() / 0.92 of what's behind it, as before
+-- 2.3.0. Rows now sit on the list's own panel (at barAlpha()), so their own
+-- alpha is what tops the panel up to that.
 local function rowAlpha()
-    return math.min(1, barAlpha() / COLOR.bg[4])
+    local panel = barAlpha()
+    local want = math.min(1, panel / COLOR.bg[4])
+    if panel >= 1 then return 1 end
+    return math.max(0, math.min(1, (want - panel) / (1 - panel)))
 end
+UI.RowAlpha = rowAlpha
 
 local function label(parent, font, justify)
     local text = parent:CreateFontString(nil, "OVERLAY", font or "GameFontHighlightSmall")
@@ -154,6 +216,27 @@ function UI.CustomerButton(parent, title, primary)
     return button
 end
 
+UI.Tint = tint
+
+-- The bar's buttons (2.3.0, Wooty Enchanting's UI.Button): flat, white text in
+-- the small font Forever's text-size setting scales, a light highlight under
+-- the mouse; a primary one is filled with the blue accent. reflowBar sizes them
+-- from that font, so they grow with it.
+local function barFont() return UI.CustomerFont("GameFontHighlightSmall") end
+local function flatButton(parent, title, primary, name, template)
+    local b = CreateFrame("Button", name, parent, template or "BackdropTemplate")
+    skin(b, primary and primaryFill or COLOR.panel)
+    b.text = label(b, barFont(), "CENTER")
+    b.text:SetAllPoints()
+    b.text:SetText(title)
+    local highlight = b:CreateTexture(nil, "HIGHLIGHT")
+    highlight:SetAllPoints()
+    highlight:SetColorTexture(1, 1, 1, 0.10)
+    b:SetHighlightTexture(highlight)
+    return b
+end
+
+
 -- Measure inherited fonts, never replace their size. Separate probes avoid
 -- disturbing visible wrapping or edit focus when a layout is measured again.
 local measures, fontListeners = {}, {}
@@ -172,6 +255,29 @@ local function measure(font, words, width)
     return math.ceil(probe:GetStringWidth()), math.ceil(probe:GetStringHeight())
 end
 UI.Measure = measure
+
+-- A button's words in the scaled font, or, while the button can't grow (in
+-- combat), in the base font when the scaled one has outgrown it; reflowBar
+-- puts the scaled font back after combat.
+-- The font a locked button's words will use in a button room high: the
+-- scaled one while it fits that height, else the base one (as captionFont).
+local function lockedFont(words, room)
+    local font = barFont()
+    local _, h = measure(font, words)
+    return h + 2 > room and "GameFontHighlightSmall" or font
+end
+
+local function captionFont(b, locked, base)
+    local font = base and "GameFontHighlightSmall" or barFont()
+    if locked and not base then
+        local w, h = measure(font, b.text:GetText())
+        if w + 4 > b:GetWidth() or h + 2 > b:GetHeight() then font = "GameFontHighlightSmall" end
+    end
+    if b.text.fontName ~= font then
+        b.text:SetFontObject(font)
+        b.text.fontName = font
+    end
+end
 function UI.OnFontsChanged(fn)
     fontListeners[#fontListeners + 1] = fn
 end
@@ -497,22 +603,41 @@ local function rowTip(tip, ticket)
     return true
 end
 
+-- A row's background: the panel, or the hover colour under the mouse, at the
+-- rows' share of the bar's opacity.
+local function rowColor(row)
+    local c = row.hovered and COLOR.hover or COLOR.panel
+    row:SetBackdropColor(c[1], c[2], c[3], rowAlpha())
+end
+
+-- The hover highlight (2.3.0): the row lights while the mouse is on it or on
+-- one of its buttons. Hooked after the tooltip, which sets the same scripts.
+local function hoverRow(row, frame)
+    frame:HookScript("OnEnter", function()
+        row.hovered = true
+        rowColor(row)
+    end)
+    frame:HookScript("OnLeave", function()
+        row.hovered = nil
+        rowColor(row)
+    end)
+end
+
+-- Where row index starts under the list's top, with every row ROW high.
+local function rowTop(index)
+    return LIST_TOP + HEAD_H + HEAD_GAP + (index - 1) * (ROW + ROW_GAP)
+end
+
 local function createRow(index)
     local row = CreateFrame("Frame", nil, ticketFrame, "BackdropTemplate")
-    row:SetSize(WIDTH, ROW)
-    row:SetPoint("TOPLEFT", 0, -HEAD_H - (index - 1) * (ROW + 1))
+    row:SetSize(WIDTH - LIST_INSET * 2, ROW)
+    row:SetPoint("TOPLEFT", LIST_INSET, -rowTop(index))
     skin(row, COLOR.panel)
-    row:SetBackdropColor(COLOR.panel[1], COLOR.panel[2], COLOR.panel[3], rowAlpha())
+    rowColor(row)
     row:EnableMouse(true)
 
-    local stripe = row:CreateTexture(nil, "ARTWORK")
-    stripe:SetPoint("TOPLEFT", 1, -1)
-    stripe:SetPoint("BOTTOMLEFT", 1, 1)
-    stripe:SetWidth(3)
-    row.stripe = stripe
-
     row.name = label(row, "GameFontNormalSmall")
-    row.name:SetPoint("LEFT", 9, 0)
+    row.name:SetPoint("LEFT", TEXT_INSET, 0)
     row.name:SetWidth(78)
     row.name:SetWordWrap(true)
     row.name:SetNonSpaceWrap(true)
@@ -540,19 +665,24 @@ local function createRow(index)
     dest.text:SetNonSpaceWrap(true)
     row.dest = dest
 
+    -- the status as a coloured tag (2.3.0): its words, on a dark shade of
+    -- their colour with a mid edge, hugging the words (positionRow sizes them)
     row.status = label(row, "GameFontHighlightSmall", "RIGHT")
     row.status:SetPoint("RIGHT", -24, 0)
     row.status:SetWidth(66)
     row.status:SetWordWrap(true)
     row.status:SetNonSpaceWrap(true)
+    row.tagEdge = row:CreateTexture(nil, "BORDER")
+    row.tagEdge:SetPoint("TOPLEFT", row.status, "TOPLEFT", -TAG_PAD, 3)
+    row.tagEdge:SetPoint("BOTTOMRIGHT", row.status, "BOTTOMRIGHT", TAG_PAD, -3)
+    row.tag = row:CreateTexture(nil, "ARTWORK")
+    row.tag:SetPoint("TOPLEFT", row.tagEdge, "TOPLEFT", 1, -1)
+    row.tag:SetPoint("BOTTOMRIGHT", row.tagEdge, "BOTTOMRIGHT", -1, 1)
 
-    local remove = CreateFrame("Button", nil, row)
+    local remove = flatButton(row, "x")
     remove:SetSize(18, 18)
-    remove:SetPoint("RIGHT", -3, 0)
-    remove.text = label(remove, "GameFontNormal", "CENTER")
-    remove.text:SetAllPoints()
-    remove.text:SetText("x")
-    remove.text:SetTextColor(0.9, 0.35, 0.35)
+    remove:SetPoint("RIGHT", -4, 0)
+    remove.text:SetTextColor(1, 0.45, 0.45)
     remove:SetScript("OnClick", function()
         local ticket = row.ticket
         if ticket and ticket.demo then
@@ -568,13 +698,9 @@ local function createRow(index)
     -- a food and water order: a few letters ("2 W") left of the x. A click opens
     -- a trade with them; while it's open the button says "Fill" and a second
     -- click puts the stacks in
-    local fill = CreateFrame("Button", nil, row, "BackdropTemplate")
+    local fill = flatButton(row, "", true)
     fill:SetSize(FILL_W, 16)
-    fill:SetPoint("RIGHT", -22, 0)
-    skin(fill, COLOR.bg)
-    fill.text = label(fill, "GameFontHighlightSmall", "CENTER")
-    fill.text:SetAllPoints()
-    fill.text:SetTextColor(COLOR.accent[1], COLOR.accent[2], COLOR.accent[3])
+    fill:SetPoint("RIGHT", -25, 0)
     fill:SetScript("OnClick", function()
         if row.ticket and row.ticket.demo then
             return -- a sample row: nothing to do
@@ -616,33 +742,37 @@ local function createRow(index)
     tooltip(row, function(tip)
         rowTip(tip, row.ticket)
     end)
+    for _, frame in ipairs({ row, dest, remove, fill }) do hoverRow(row, frame) end
 
     rows[index] = row
     return row
 end
 
+-- A row's status: its words and the STATUS colour they're tagged in.
 local function ticketStatus(ticket)
+    local text, kind = "joined", "joined"
     if ticket.whereOnly then
-        return not ticket.demo and ns.Shop.WhoPending(ticket) and "asking..." or "where?", 1, 0.5, 0.25
+        text, kind = not ticket.demo and ns.Shop.WhoPending(ticket) and "asking..." or "where?", "where"
     elseif ticket.queued then
         local _, place = ns.Shop.Queued(ticket.name)
-        return "waiting " .. (place or "?"), 0.7, 0.55, 1
+        text, kind = "waiting " .. (place or "?"), "waiting"
     elseif ticket.orderOnly then -- food and water, no portal
-        return "order", 0.95, 0.95, 0.5
+        text, kind = "order", "order"
     elseif ticket.travelled then
-        return "gone", 0.4, 1, 0.4
+        text, kind = "gone", "gone"
     elseif ticket.paid > 0 then
-        return ns.Money(ticket.paid), 1, 0.82, 0
+        text, kind = ns.Money(ticket.paid), "paid"
     elseif ticket.busy and ticket.busy.on then -- invited while in someone else's group; tried again for a while
-        return "in a group", 1, 0.65, 0.2
+        text, kind = "in a group", "busy"
     elseif not ticket.joined then
-        return "invited", 0.6, 0.6, 0.6
+        text, kind = "invited", "invited"
     elseif ticket.place then
-        return ticket.place, 1, 0.5, 0.3
+        text, kind = ticket.place, "place"
     elseif ticket.seenNear then
-        return "here", 0.41, 0.80, 0.94
+        text, kind = "here", "here"
     end
-    return "joined", 0.9, 0.9, 0.9
+    local c = STATUS[kind]
+    return text, c[1], c[2], c[3]
 end
 
 -- Demo mode (2.2.0, idea from Khromium): sample rows that only the bar
@@ -793,6 +923,7 @@ local function placeTickets()
         ticketFrame:ClearAllPoints()
         ticketFrame:SetPoint("TOPLEFT", (menu and menu:IsShown()) and menu or bar, "BOTTOMLEFT", 0, -2)
         applyNames() -- they hang the same way
+        if layoutCalls then layoutCalls() end -- and calls hanging below them move
     end
     for kind, button in pairs(supply) do
         if button.SetBackdropBorderColor then
@@ -881,15 +1012,13 @@ local function toggleMenu(kind)
         menu:Show()
     end
     placeTickets()
+    if reflowBar(true) then applyNames() end -- the menu takes room from the list
 end
 
 local function createSupplyButton(kind, title, x)
-    local button = CreateFrame("Button", nil, bar, "BackdropTemplate")
+    local button = flatButton(bar, title)
     button:SetSize(SUPPLY_W, SUPPLY_H)
     button:SetPoint("TOPLEFT", bar, "TOPLEFT", x, -(HEADER + PORTAL_H + 12))
-    skin(button, COLOR.panel)
-    button.text = label(button, "GameFontNormalSmall", "CENTER")
-    button.text:SetAllPoints()
     button.title = title
     button:SetScript("OnClick", function()
         toggleMenu(kind)
@@ -908,7 +1037,7 @@ function UI.RefreshSupply()
     if not supply.food then
         supply.food = createSupplyButton("food", "Food", 8)
         supply.water = createSupplyButton("water", "Water", 8 + SUPPLY_W + 4)
-        supply.runes = label(bar, "GameFontNormalSmall", "RIGHT")
+        supply.runes = label(bar, "GameFontHighlightSmall", "RIGHT")
         supply.runes:SetPoint("TOPRIGHT", bar, "TOPRIGHT", -8, -(HEADER + PORTAL_H + 12 + 4))
     end
     for _, kind in ipairs({ "food", "water" }) do
@@ -982,6 +1111,16 @@ local function createNameButton(index)
             tip:AddLine("Right-click: open trade", 0.8, 0.8, 0.8)
         end
     end)
+    -- the row under it lights too (only its colour: nothing secure changes)
+    for script, on in pairs({ OnEnter = true, OnLeave = false }) do
+        button:HookScript(script, function()
+            local row = rows[index]
+            if row then
+                row.hovered = on or nil
+                rowColor(row)
+            end
+        end)
+    end
     nameButtons[index] = button
     return button
 end
@@ -1014,10 +1153,10 @@ function applyNames()
                 button:SetSize(width, ROW)
                 button.layoutWidth, button.layoutHeight = width, ROW
             end
-            if button.anchor ~= anchor or button.rowHeight ~= ROW or button.headHeight ~= HEAD_H then
+            if button.anchor ~= anchor or button.rowHeight ~= ROW or button.headHeight ~= HEAD_H or button.rowGap ~= ROW_GAP then
                 button:ClearAllPoints()
-                button:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 9, -2 - HEAD_H - (index - 1) * (ROW + 1)) -- over row index
-                button.anchor, button.rowHeight, button.headHeight = anchor, ROW, HEAD_H
+                button:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", LIST_INSET + TEXT_INSET, -2 - rowTop(index)) -- over row index
+                button.anchor, button.rowHeight, button.headHeight, button.rowGap = anchor, ROW, HEAD_H, ROW_GAP
             end
             if button:IsShown() ~= (name ~= nil) then button:SetShown(name ~= nil) end
         end
@@ -1025,58 +1164,101 @@ function applyNames()
 end
 
 local function minimumColumns()
+    -- in the font the row buttons' words use: the base one when compact
+    local font = compact and "GameFontHighlightSmall" or barFont()
     return { name = 78, dest = 82, status = 66,
-        fill = math.max(FILL_W, measure("GameFontHighlightSmall", "6W 5F") + 10,
-            measure("GameFontHighlightSmall", "6 W+F") + 10, measure("GameFontHighlightSmall", "Fill") + 10),
-        remove = math.max(18, measure("GameFontNormal", "x") + 8) }
+        fill = math.max(FILL_W, measure(font, "6W 5F") + 10, measure(font, "6 W+F") + 10, measure(font, "Fill") + 10),
+        remove = math.max(18, measure(font, "x") + 10) }
 end
 
+-- Inside a row, from the right: the x 4 in, the order button 3 left of it,
+-- then 8 to the status tag's edge and TAG_PAD to its words.
+local function fillRight(c) return c.remove + 4 + 3 end
+local function tagRight(c) return fillRight(c) + c.fill + 8 end
+local function statusRight(c) return tagRight(c) + TAG_PAD end
+
 local function columnsWidth(c)
-    return 9 + c.name + 8 + c.dest + 8 + c.status + 8 + c.fill + 4 + c.remove + 6
+    return LIST_INSET * 2 + TEXT_INSET + c.name + 8 + c.dest + 8 + TAG_PAD + c.status + statusRight(c)
 end
 
 local function rowTextHeight(row, c)
     local _, name = measure("GameFontNormalSmall", row.name:GetText(), c.name)
     local _, dest = measure("GameFontHighlightSmall", row.dest.text:GetText(), c.dest)
     local _, status = measure("GameFontHighlightSmall", row.status:GetText(), c.status)
-    local _, fill = measure("GameFontHighlightSmall")
-    local _, remove = measure("GameFontNormal")
-    return math.max(22, name + 8, dest + 8, status + 8, fill + 10, remove + 8)
+    if compact then -- 2.2.3's row: base-font buttons, less padding
+        local _, button = measure("GameFontHighlightSmall")
+        return math.max(22, name + 8, dest + 8, status + 8, button + 10)
+    end
+    local _, button = measure(barFont())
+    return math.max(24, name + 10, dest + 10, status + 12, button + 12)
 end
 
--- The headings line up with the columns positionRow sets, in the list's top HEAD_H.
+-- The headings line up with the columns positionRow sets, LIST_TOP down the
+-- list, over the inset rows.
 local heads
 local function positionHeads(width, c)
     if not heads then return end
     heads:ClearAllPoints()
-    heads:SetPoint("TOPLEFT", 0, 0)
+    heads:SetPoint("TOPLEFT", 0, -LIST_TOP)
     heads:SetSize(width, HEAD_H)
     heads.name:ClearAllPoints()
-    heads.name:SetPoint("LEFT", 9, 0)
+    heads.name:SetPoint("LEFT", LIST_INSET + TEXT_INSET, 0)
     heads.name:SetWidth(c.name)
     heads.dest:ClearAllPoints()
-    heads.dest:SetPoint("LEFT", 9 + c.name + 8, 0)
+    heads.dest:SetPoint("LEFT", LIST_INSET + TEXT_INSET + c.name + 8, 0)
     heads.dest:SetWidth(c.dest)
     heads.status:ClearAllPoints()
-    heads.status:SetPoint("RIGHT", -(c.remove + 10 + c.fill + 8), 0)
+    heads.status:SetPoint("RIGHT", -(LIST_INSET + statusRight(c)), 0)
     heads.status:SetWidth(c.status)
 end
 
-local function positionRow(row, top, width, height, c)
+-- locked: a row whose height can't change (its secure name is fixed in
+-- combat), so its status stays on one line and its tag inside the row
+local function positionRow(row, top, width, height, c, locked)
+    if locked then
+        -- a font change in combat: the order button and x take the width
+        -- their words need now, out of the status column (the name keeps its
+        -- width, so its secure button still matches). Widths are measured in
+        -- the font each will use (round 4 fix), so a status that fitted keeps its room.
+        local room = height - (compact and 4 or 6)
+        local words = row.fill.text:GetText()
+        local function font(text) return compact and "GameFontHighlightSmall" or lockedFont(text, room) end
+        local fill = row.fill:IsShown() and measure(font(words), words) + 10 or 0
+        local remove = measure(font("x"), "x") + 10
+        if fill > c.fill or remove > c.remove then
+            local grown = {}
+            for key, value in pairs(c) do grown[key] = value end
+            grown.fill, grown.remove = math.max(c.fill, fill), math.max(c.remove, remove)
+            grown.status = math.max(1, c.status - (grown.fill - c.fill) - (grown.remove - c.remove))
+            c = grown
+        end
+    end
     row:ClearAllPoints()
-    row:SetPoint("TOPLEFT", 0, -top)
-    row:SetSize(width, height)
+    row:SetPoint("TOPLEFT", LIST_INSET, -top)
+    row:SetSize(width - LIST_INSET * 2, height)
     row.name:SetWidth(c.name)
+    row.name:SetWordWrap(not locked) -- a locked row can't grow: one line, the tooltip has it all
+    local inset = compact and 4 or 6
     row.dest:ClearAllPoints()
-    row.dest:SetPoint("LEFT", 9 + c.name + 8, 0)
+    row.dest:SetPoint("LEFT", TEXT_INSET + c.name + 8, 0)
     row.dest:SetSize(c.dest, height)
-    row.remove:SetSize(c.remove, height - 4)
+    row.remove:SetSize(c.remove, height - inset)
     row.fill:ClearAllPoints()
-    row.fill:SetPoint("RIGHT", -(c.remove + 10), 0)
-    row.fill:SetSize(c.fill, height - 4)
+    row.fill:SetPoint("RIGHT", -fillRight(c), 0)
+    row.fill:SetSize(c.fill, height - inset)
     row.status:ClearAllPoints()
-    row.status:SetPoint("RIGHT", -(c.remove + 10 + c.fill + 8), 0)
-    row.status:SetWidth(c.status)
+    row.status:SetPoint("RIGHT", -statusRight(c), 0)
+    row.status:SetWordWrap(not locked)
+    -- the tag hugs its words, up to the column's width
+    row.status:SetWidth(math.min(c.status, measure("GameFontHighlightSmall", row.status:GetText()) + 1))
+    captionFont(row.fill, locked, compact)
+    captionFont(row.remove, locked, compact)
+    -- the tag only where its words fit the row (a locked row's may not);
+    -- measured whole, as the game measures a cut line by what's shown
+    local statusW, statusH = measure("GameFontHighlightSmall", row.status:GetText())
+    local tagged = not locked or (statusH + 6 <= height and statusW <= c.status + 1)
+    row.tag:SetShown(tagged)
+    row.tagEdge:SetShown(tagged)
 end
 
 local columns
@@ -1086,7 +1268,7 @@ local function combatRowColumns()
     for index = 1, rowCount do
         local fill = rows[index].fill
         if fill:IsShown() then
-            c.fill = math.max(c.fill, measure("GameFontHighlightSmall", fill.text:GetText()) + 10)
+            c.fill = math.max(c.fill, measure(compact and "GameFontHighlightSmall" or barFont(), fill.text:GetText()) + 10)
         end
     end
     -- Keep the current font's action buttons at full width. The other three
@@ -1103,20 +1285,50 @@ end
 local function layoutCombatRows()
     -- Secure names are siblings of the list. Keep occupied hitboxes aligned.
     -- New rows below them can grow independently while the bar is locked.
-    local flexibleColumns
-    local top = HEAD_H
-    for index = 1, rowCount do
-        local row, hit = rows[index], nameButtons[index]
-        local c, height = columns, ROW
-        if not (c and hit and hit:IsShown()) then
-            flexibleColumns = flexibleColumns or combatRowColumns()
-            c = flexibleColumns
-            height = math.max(ROW, rowTextHeight(row, c))
+    -- tight: the new rows take compact metrics (2.2.3's), for when the list
+    -- would otherwise run past the room below the bar (round 12 fix)
+    local function place(tight)
+        local flexibleColumns -- per pass: a tight pass measures its buttons in the base font
+        local top = LIST_TOP + HEAD_H + HEAD_GAP
+        local gap = ROW_GAP
+        for index = 1, rowCount do
+            local row, hit = rows[index], nameButtons[index]
+            local c, height, locked = columns, ROW, true
+            gap = ROW_GAP
+            if not (c and hit and hit:IsShown()) then
+                locked = false
+                local was = compact
+                compact = compact or tight
+                flexibleColumns = flexibleColumns or combatRowColumns()
+                c = flexibleColumns
+                height = math.max(compact and 22 or ROW, rowTextHeight(row, c))
+                positionRow(row, top, WIDTH, height, c, locked)
+                if compact then gap = 1 end
+                compact = was
+            else
+                positionRow(row, top, WIDTH, height, c, locked)
+            end
+            top = top + height + gap
         end
-        positionRow(row, top, WIDTH, height, c)
-        top = top + height + 1
+        return top - gap + LIST_BOTTOM
     end
-    ticketFrame:SetSize(WIDTH, math.max(1, top))
+    local height = place(false)
+    if not compact and height > listRoom() then
+        local anyLocked = false
+        for index = 1, rowCount do
+            local hit = nameButtons[index]
+            if columns and hit and hit:IsShown() then anyLocked = true end
+        end
+        if anyLocked then
+            height = place(true) -- the locked rows keep their place; only new ones tighten
+        else
+            -- nothing secure in the list yet: all of it compact, headings too
+            setCompact(true)
+            positionHeads(WIDTH, columns or minimumColumns())
+            height = place(false)
+        end
+    end
+    ticketFrame:SetSize(WIDTH, height)
 end
 
 reflowBar = function(force)
@@ -1125,21 +1337,71 @@ reflowBar = function(force)
     if InCombatLockdown() then
         pendingTextLayout = true
         layoutCombatRows()
+        -- the bar can't grow in combat: today's gold gets its width, the state
+        -- line the rest, on one line if wrapping wouldn't fit its room
+        local goldW = measure("GameFontNormalSmall", bar.gold:GetText())
+        local stateW = math.max(1, WIDTH - 16 - (goldW > 0 and goldW + 8 or 0))
+        bar.gold:SetWidth(goldW)
+        bar.title:SetWidth(stateW)
+        local _, stateH = measure("GameFontHighlightSmall", bar.title:GetText(), stateW)
+        bar.title:SetWordWrap(stateH <= HEADER - TOP_H - 4)
+        for _, b in ipairs({ bar.toggle, bar.onCall, bar.ad, supply.food, supply.water }) do captionFont(b, true) end
+        layoutCalls()
         return
     end
     pendingTextLayout = false
-    local function size(font, words, minW, minH)
-        local w, h = measure(font, words)
-        return math.max(minW or 0, w + 12), math.max(minH or 0, h + 8)
+    -- Enchanting's spacing first; compact if the list then wouldn't fit below the bar
+    local function layout()
+        layoutOnce()
+        if menu then -- the menu sized for this layout first: its height takes from the list's room
+            menu:SetScale(bar:GetScale())
+            if menu:IsShown() then fillMenu() else menu:SetWidth(WIDTH) end
+        end
     end
-    local toggleW, toggleH = size("GameFontNormalSmall", "Close shop", 62, 18)
-    local callW = size("GameFontNormalSmall", "On call", 56, 18)
+    setCompact(false)
+    layout()
+    if rowCount > 0 and listHeight() > listRoom() then
+        setCompact(true)
+        layout()
+    end
+    layoutCalls() -- calls hanging under the bar move with its new height
+    return true
+end
+
+-- The list's height as laid out now, and the room for it under the bar (and
+-- the food menu, when open), in the bar's units: from where the bar is, or
+-- with the bar at the screen's top when the client can't say.
+listHeight = function()
+    return rowTop(math.max(1, rowCount) + 1) - ROW_GAP + LIST_BOTTOM
+end
+listRoom = function()
+    local menuH = (menu and menu:IsShown()) and menu:GetHeight() + 2 or 0
+    local bottom = bar.GetBottom and bar:GetBottom()
+    if type(bottom) == "number" then return bottom - 2 - menuH end
+    local screen = UIParent:GetHeight() / math.max(0.01, bar:GetScale())
+    return screen - bar:GetHeight() - 2 - menuH
+end
+
+-- One layout of the bar and list for the current fonts and mode.
+layoutOnce = function()
+    for _, b in ipairs({ bar.toggle, bar.onCall, bar.ad, supply.food, supply.water }) do captionFont(b, false, compact) end
+    -- the bar's buttons fit their text in the scaled small font (2.3.0,
+    -- Wooty Enchanting's b.Fit); a switch is sized for its wider words.
+    -- Compact: the base font, as in 2.2.3
+    local font = compact and "GameFontHighlightSmall" or barFont()
+    local function size(words, minW)
+        local w, h = measure(font, words)
+        return math.max(minW or 0, w + 14), math.max(20, h + 8)
+    end
+    local toggleW, buttonH = size("Close shop", 62)
+    toggleW = math.max(toggleW, (size("Open shop")))
+    local callW = size("On call", 56)
+    local adW = math.max((size(bar.ad.text:GetText(), 30)), (size("600")))
+    local brandW, brandH = measure("GameFontNormal", bar.brand:GetText())
     local goldW, goldH = measure("GameFontNormalSmall", bar.gold:GetText())
-    local adW, adH = size("GameFontNormalSmall", bar.ad.text:GetText(), 26, 16)
-    adW = math.max(adW, measure("GameFontNormalSmall", "600") + 12)
-    local foodW, foodH = size("GameFontNormalSmall", supply.food.text:GetText(), 84, 18)
-    local waterW, waterH = size("GameFontNormalSmall", supply.water.text:GetText(), 84, 18)
-    local runeW, runeH = measure("GameFontNormalSmall", supply.runes:GetText())
+    local foodW, foodH = size(supply.food.text:GetText(), 84)
+    local waterW, waterH = size(supply.water.text:GetText(), 84)
+    local runeW, runeH = measure("GameFontHighlightSmall", supply.runes:GetText())
     SUPPLY_H = math.max(foodH, waterH, runeH + 8)
     columns = minimumColumns()
     local _, headFont = measure("GameFontDisableSmall")
@@ -1154,9 +1416,12 @@ reflowBar = function(force)
         columns.name = math.max(columns.name, math.min(180, name))
         columns.dest = math.max(columns.dest, math.min(180, measure("GameFontHighlightSmall", row.dest.text:GetText()) + 8))
         columns.status = math.max(columns.status, math.min(180, status))
-        columns.fill = math.max(columns.fill, measure("GameFontHighlightSmall", row.fill.text:GetText()) + 10)
+        columns.fill = math.max(columns.fill, measure(font, row.fill.text:GetText()) + 10)
     end
-    WIDTH = math.max(264, 6 + toggleW + 4 + callW + 12 + goldW + 6 + adW + 6 + 16 + 6,
+    -- the header row: logo and title on the left, then the switches, AD and the gear
+    local switches = toggleW + 4 + callW + 4 + adW + 6 + 16 + 7
+    WIDTH = math.max(MIN_WIDTH, 6 + 18 + 6 + brandW + 10 + switches,
+        16 + goldW + 8 + 100, -- the state line keeps room beside today's gold
         8 + foodW + 4 + waterW + 12 + runeW + 8,
         columnsWidth(columns))
     local badgeW, badgeH = measure("NumberFontNormalLarge", "99")
@@ -1171,15 +1436,35 @@ reflowBar = function(force)
         bar.empty:SetWordWrap(true)
         PORTAL_H = math.max(PORTAL_H, emptyH + 12)
     end
-    local _, stateH = measure("GameFontNormalSmall", bar.title:GetText(), WIDTH - 16)
-    HEADER = math.max(26, math.max(toggleH, goldH, adH) + 10) + stateH + 2
+    TOP_H = compact and math.max(26, brandH + 10, buttonH + 6) or math.max(28, brandH + 12, buttonH + 8)
+    local stateW = WIDTH - 16 - (goldW > 0 and goldW + 8 or 0)
+    local _, stateH = measure("GameFontHighlightSmall", bar.title:GetText(), stateW)
+    if compact and goldW > 0 then
+        -- compact keeps 2.2.4's height: the state gets the whole width it had
+        -- there (gold sat in the header then), the bar widening for the gold
+        local _, fullH = measure("GameFontHighlightSmall", bar.title:GetText(), WIDTH - 16)
+        if stateH > fullH then
+            WIDTH = WIDTH + goldW + 8
+            stateW, stateH = WIDTH - 16 - goldW - 8, fullH
+        end
+    end
+    HEADER = TOP_H + math.max(stateH, goldH) + (compact and 2 or 4)
     bar:SetSize(WIDTH, HEADER + PORTAL_H + 12 + SUPPLY_H + 6)
-    bar.toggle:SetSize(toggleW, toggleH)
-    bar.onCall:SetSize(callW, toggleH)
+    bar.icon:ClearAllPoints()
+    bar.icon:SetPoint("TOPLEFT", 6, -1 - math.floor((TOP_H - 18) / 2))
+    bar.brand:SetWidth(WIDTH - 6 - 18 - 6 - 10 - switches)
     bar.settings:ClearAllPoints()
-    bar.settings:SetPoint("TOPRIGHT", -6, -(6 + (toggleH - 16) / 2))
-    bar.title:SetWidth(WIDTH - 16)
-    bar.ad:SetSize(adW, adH)
+    bar.settings:SetPoint("TOPRIGHT", -7, -1 - math.floor((TOP_H - 16) / 2))
+    bar.toggle:SetSize(toggleW, buttonH)
+    bar.onCall:SetSize(callW, buttonH)
+    bar.ad:SetSize(adW, buttonH)
+    bar.title:ClearAllPoints()
+    bar.title:SetPoint("TOPLEFT", 8, -(TOP_H + 2))
+    bar.title:SetWidth(stateW)
+    bar.title:SetWordWrap(true)
+    bar.gold:ClearAllPoints()
+    bar.gold:SetPoint("TOPRIGHT", -8, -(TOP_H + 2))
+    bar.gold:SetWidth(goldW)
     for _, button in pairs(portalButtons) do
         button:SetSize(PORTAL, PORTAL_H)
         button.icon:SetSize(PORTAL, PORTAL)
@@ -1204,20 +1489,17 @@ reflowBar = function(force)
     supply.runes:SetPoint("RIGHT", supply.water, "RIGHT", runeW + 12, 0)
     supply.runes:SetWidth(runeW)
     local _, rowFont = measure("GameFontHighlightSmall")
-    ROW = math.max(22, rowFont + 10)
-    for index = 1, rowCount do
-        ROW = math.max(ROW, rowTextHeight(rows[index], columns))
+    local function rowHeight()
+        local h = compact and math.max(22, rowFont + 10) or math.max(24, rowFont + 12)
+        for index = 1, rowCount do h = math.max(h, rowTextHeight(rows[index], columns)) end
+        return h
     end
+    ROW = rowHeight()
     positionHeads(WIDTH, columns)
     for index = 1, rowCount do
-        positionRow(rows[index], HEAD_H + (index - 1) * (ROW + 1), WIDTH, ROW, columns)
+        positionRow(rows[index], rowTop(index), WIDTH, ROW, columns)
     end
-    ticketFrame:SetSize(WIDTH, HEAD_H + math.max(1, rowCount * (ROW + 1)))
-    if menu then
-        menu:SetScale(bar:GetScale())
-        if menu:IsShown() then fillMenu() else menu:SetWidth(WIDTH) end
-    end
-    return true
+    ticketFrame:SetSize(WIDTH, listHeight())
 end
 
 UI.OnFontsChanged(function() if reflowBar(true) then applyNames() end end)
@@ -1301,6 +1583,11 @@ local function refreshMarkerInputs()
         end)
         button:SetScript("OnEnter", bar.toggle:GetScript("OnEnter"))
         button:SetScript("OnLeave", bar.toggle:GetScript("OnLeave"))
+        -- it takes the mouse over the switch, so it carries the switch's hover highlight
+        local highlight = button:CreateTexture(nil, "HIGHLIGHT")
+        highlight:SetAllPoints()
+        highlight:SetColorTexture(1, 1, 1, 0.10)
+        button:SetHighlightTexture(highlight)
         bar.markerToggle = button
     end
     prepareToggle(bar.markerToggle)
@@ -1320,13 +1607,16 @@ end
 -- hitboxes in place. Only the item button is protected.
 local callRows, scrollButton = {}, nil
 
-local function callAction(row, title, fn)
-    local b = CreateFrame("Button", nil, row, "BackdropTemplate")
-    skin(b, COLOR.bg)
-    b.text = label(b, "GameFontHighlightSmall", "CENTER")
-    b.text:SetAllPoints()
-    b.text:SetText(title)
-    b:SetSize(measure("GameFontHighlightSmall", title) + 12, 24)
+-- A call's button fits its words in the bar's font, as it is now (Forever's
+-- text size can change it); RefreshCalls fits them again each time.
+local function fitCall(b)
+    local w, h = measure(barFont(), b.text:GetText())
+    b:SetSize(w + 14, math.max(24, h + 8))
+end
+
+local function callAction(row, title, fn, primary)
+    local b = flatButton(row, title, primary)
+    fitCall(b)
     b:SetScript("OnMouseDown", function(self) self.pressedCall = row.call end)
     b:SetScript("OnClick", function(self)
         if not self.pressedCall or self.pressedCall == row.call then fn(row.call) end
@@ -1344,9 +1634,9 @@ local function callRow(i)
     row.info:SetPoint("LEFT", 6, 0)
     row.decline = callAction(row, "Decline", ns.MageCalls.Decline)
     row.decline:SetPoint("RIGHT", -4, 0)
-    row.accept = callAction(row, "Accept", ns.MageCalls.Accept)
+    row.accept = callAction(row, "Accept", ns.MageCalls.Accept, true)
     row.accept:SetPoint("RIGHT", row.decline, "LEFT", -3, 0)
-    row.offer = callAction(row, "Offer pickup", ns.MageCalls.OfferPickup)
+    row.offer = callAction(row, "Offer pickup", ns.MageCalls.OfferPickup, true)
     row.offer:SetPoint("RIGHT", -4, 0)
     tooltip(row.offer, function(tip)
         tip:SetText("Offer pickup")
@@ -1371,14 +1661,10 @@ local function callRow(i)
 end
 
 local function makeScrollButton()
-    scrollButton = CreateFrame("Button", "WootyPortalsLiminalPassage", bar,
+    scrollButton = flatButton(bar, "Liminal Passage", true, "WootyPortalsLiminalPassage",
         "SecureActionButtonTemplate,SecureHandlerStateTemplate,BackdropTemplate")
     local b = scrollButton
-    skin(b, COLOR.bg)
-    b.text = label(b, "GameFontHighlightSmall", "CENTER")
-    b.text:SetAllPoints()
-    b.text:SetText("Liminal Passage")
-    b:SetSize(measure("GameFontHighlightSmall", "Liminal Passage") + 14, 24)
+    fitCall(b)
     b:SetFrameLevel(bar:GetFrameLevel() + 5)
     b:RegisterForClicks("LeftButtonUp")
     b:SetAttribute("useOnKeyDown", false)
@@ -1405,39 +1691,32 @@ local function makeScrollButton()
     return b
 end
 
-function UI.RefreshCalls()
-    if not bar or not ns.MageCalls then return end
-    local list, ride = ns.MageCalls.Rows()
-    if ride then table.insert(list, 1, ride) end
-    if #list == 0 and #callRows == 0 then return end
+-- Sizes and places the call rows on show and their buttons for the bar as it
+-- is now. Geometry only: it never asks MageCalls anything, so the bar or list
+-- changing size (reflowBar, placeTickets) can't change which calls show
+-- (2.3.0 review fix). Runs in combat too; the secure Liminal Passage button
+-- is only fitted and moved out of combat.
+layoutCalls = function()
+    local shown = {}
+    for _, row in ipairs(callRows) do
+        if row.call then shown[#shown + 1] = row end
+    end
+    if #shown == 0 then return end
     local height = 2
-    for i, c in ipairs(list) do
-        local row = callRows[i] or callRow(i)
-        row.call = c
-        local active = c == ride
+    for _, row in ipairs(shown) do
+        for _, b in ipairs({ row.accept, row.decline, row.offer }) do fitCall(b) end
         local actionWidth = row.accept:GetWidth() + row.decline:GetWidth() + 14
-        local action = c.mode == "remote" and "Pickup at " or "Meet in "
-        local info = c.name .. " · " .. action .. c.town .. " → " .. c.destination
-        if c.publicLead then
-            info = c.name .. " · Public pickup at " .. c.town .. " → " .. c.destination
+        if row.call.publicLead then
             actionWidth = row.offer:GetWidth() + 12
-        elseif active then
-            if c.away then info = info .. " · Arrived"
-            elseif not c.ticket.joined then info = info .. " · Waiting for party"
-            elseif not ns.MageCalls.ScrollUnit(c) then info = info .. " · Waiting for scroll, party and rest" end
-            actionWidth = measure("GameFontHighlightSmall", "Liminal Passage") + 26
+        elseif row.active then
+            actionWidth = measure(barFont(), "Liminal Passage") + 26
         end
         local w = math.max(60, WIDTH - actionWidth - 8)
-        local _, h = measure("GameFontHighlightSmall", info, w)
-        h = math.max(30, h + 10)
+        local _, h = measure("GameFontHighlightSmall", row.info:GetText(), w)
+        h = math.max(30, h + 10, row.accept:GetHeight() + 6)
         height = height + h + 1
         row:SetSize(WIDTH, h)
         row.info:SetWidth(w)
-        row.info:SetText(info)
-        row.offer:SetShown(c.publicLead == true)
-        row.accept:SetShown(not active and not c.publicLead)
-        row.decline:SetShown(not active and not c.publicLead)
-        row:Show()
     end
     local barTop, screenTop = bar:GetTop(), UIParent:GetTop()
     local below = barTop and screenTop and barTop + height > screenTop * UIParent:GetEffectiveScale() / bar:GetEffectiveScale()
@@ -1448,22 +1727,55 @@ function UI.RefreshCalls()
         if menu and menu:IsShown() then offset = offset + menu:GetHeight() + 2 end
         if ticketFrame:IsShown() then offset = offset + ticketFrame:GetHeight() + 2 end
     end
-    for i, c in ipairs(list) do
-        local row = callRows[i]
+    for _, row in ipairs(shown) do
         row:ClearAllPoints()
         row:SetPoint(anchor, bar, origin, 0, sign * offset)
-        if c == ride and not InCombatLockdown() then
-            local b = scrollButton or makeScrollButton()
-            b.call = c
-            b:ClearAllPoints()
-            b:SetPoint("RIGHT", bar, below and "BOTTOMRIGHT" or "TOPRIGHT", -4, sign * (offset + row:GetHeight() / 2))
-            b:SetShown(ns.MageCalls.ScrollUnit(c) ~= nil)
+        if row.active and scrollButton and scrollButton.call == row.call and not InCombatLockdown() then
+            fitCall(scrollButton) -- secure: only out of combat, as here
+            scrollButton:ClearAllPoints()
+            scrollButton:SetPoint("RIGHT", bar, below and "BOTTOMRIGHT" or "TOPRIGHT", -4, sign * (offset + row:GetHeight() / 2))
         end
         offset = offset + row:GetHeight() + 1
     end
+end
+
+function UI.RefreshCalls()
+    if not bar or not ns.MageCalls then return end
+    local list, ride = ns.MageCalls.Rows()
+    if ride then table.insert(list, 1, ride) end
+    if #list == 0 and #callRows == 0 then return end
+    for i, c in ipairs(list) do
+        local row = callRows[i] or callRow(i)
+        row.call = c
+        local active = c == ride
+        row.active = active
+        local action = c.mode == "remote" and "Pickup at " or "Meet in "
+        local info = c.name .. " · " .. action .. c.town .. " → " .. c.destination
+        if c.publicLead then
+            info = c.name .. " · Public pickup at " .. c.town .. " → " .. c.destination
+        elseif active then
+            if c.away then info = info .. " · Arrived"
+            elseif not c.ticket.joined then info = info .. " · Waiting for party"
+            elseif not ns.MageCalls.ScrollUnit(c) then info = info .. " · Waiting for scroll, party and rest" end
+        end
+        row.info:SetText(info)
+        row.offer:SetShown(c.publicLead == true)
+        row.accept:SetShown(not active and not c.publicLead)
+        row.decline:SetShown(not active and not c.publicLead)
+        row:Show()
+    end
     for i = #list + 1, #callRows do
         callRows[i].call = nil
+        callRows[i].active = nil
         callRows[i]:Hide()
+    end
+    if ride and not InCombatLockdown() then
+        local b = scrollButton or makeScrollButton()
+        b.call = ride
+    end
+    layoutCalls()
+    if ride and not InCombatLockdown() then
+        scrollButton:SetShown(ns.MageCalls.ScrollUnit(ride) ~= nil)
     end
     if not ride and scrollButton and not InCombatLockdown() then
         scrollButton.call = nil
@@ -1572,7 +1884,9 @@ function UI.Refresh()
         local text, r, g, b = ticketStatus(ticket)
         setLayoutText(row.status, text)
         row.status:SetTextColor(r, g, b)
-        row.stripe:SetColorTexture(r, g, b, 1)
+        local fill, edge = UI.TagColors(r, g, b)
+        row.tag:SetColorTexture(unpack(fill))
+        row.tagEdge:SetColorTexture(unpack(edge))
         row:Show()
     end
     for index = #tickets + 1, #rows do
@@ -1622,6 +1936,7 @@ function UI.ResetPosition()
     ns.db.bar.point, ns.db.bar.x, ns.db.bar.y = "CENTER", 0, 200
     bar:ClearAllPoints()
     bar:SetPoint("CENTER", UIParent, "CENTER", 0, 200)
+    if reflowBar(true) then applyNames() end
     UI.ShowBar(true)
 end
 
@@ -1637,8 +1952,10 @@ function UI.ShowBar(show)
     end
     bar:SetShown(ns.db.barShown)
     if menu and not ns.db.barShown then
+        local wasOpen = menu:IsShown()
         menu:Hide()
         placeTickets()
+        if wasOpen and reflowBar(true) then applyNames() end -- the menu's room is the list's again
     end
 end
 
@@ -1652,6 +1969,13 @@ function UI.ToggleBar()
 end
 
 function UI.HeadingHeight() return HEAD_H end
+
+-- The customer list's geometry (2.3.0): rows and headings sit inset in the
+-- list's own panel, ROW high and gap apart; text sits text into a row.
+function UI.ListGeometry()
+    return { inset = LIST_INSET, top = LIST_TOP, gap = ROW_GAP, bottom = LIST_BOTTOM, text = TEXT_INSET,
+        tagPad = TAG_PAD, row = ROW, head = HEAD_H }
+end
 
 -- No entries in the game's right-click menus (2.2.2). 2.2.0 added "Where are
 -- they? (/who)" to the chat and unit frame menus through Menu.ModifyMenu; a
@@ -1702,9 +2026,8 @@ end
 function UI.ApplyAlpha()
     if not bar then return end
     bar:SetBackdropColor(COLOR.bg[1], COLOR.bg[2], COLOR.bg[3], barAlpha())
-    for _, row in ipairs(rows) do
-        row:SetBackdropColor(COLOR.panel[1], COLOR.panel[2], COLOR.panel[3], rowAlpha())
-    end
+    ticketFrame:SetBackdropColor(COLOR.bg[1], COLOR.bg[2], COLOR.bg[3], barAlpha())
+    for _, row in ipairs(rows) do rowColor(row) end
 end
 
 function UI.ApplyScale()
@@ -1723,7 +2046,7 @@ function UI.AfterCombat()
     end
     if pendingShow then
         pendingShow = nil
-        bar:SetShown(ns.db.barShown)
+        UI.ShowBar(ns.db.barShown) -- as out of combat: closes the food menu with the bar, re-fits the list
     end
     if menu and menu:IsShown() then
         fillMenu()
@@ -1756,10 +2079,12 @@ function UI.Build()
     end)
     bar:SetScript("OnDragStop", function(self)
         if InCombatLockdown() then
+            pendingTextLayout = true -- the room below may have changed: lay out after combat
             return -- the game blocks this in combat; it ends the drag itself
         end
         self:StopMovingOrSizing()
         savePosition()
+        if reflowBar(true) then applyNames() end -- the room below it changed: compact or not
     end)
 
     local accent = bar:CreateTexture(nil, "ARTWORK")
@@ -1768,47 +2093,25 @@ function UI.Build()
     accent:SetHeight(2)
     accent:SetColorTexture(COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], 1)
 
-    -- open / closed switch
-    local toggle = CreateFrame("Button", nil, bar, "BackdropTemplate")
-    toggle:SetSize(62, 18)
-    toggle:SetPoint("TOPLEFT", 6, -6)
-    skin(toggle, COLOR.panel)
-    toggle.text = label(toggle, "GameFontNormalSmall", "CENTER")
-    toggle.text:SetAllPoints()
-    toggle.text:SetTextColor(1, 1, 1)
-    toggle:SetScript("OnClick", function()
-        ns.Channel.OnClick()
-        ns.Shop.Toggle()
-    end)
-    tooltip(toggle, function(tip)
-        tip:SetText(ns.open and "Shop is open" or "Shop is closed", 1, 1, 1)
-        tip:AddLine("Click to " .. (ns.open and "stop" or "start") .. " inviting people who ask for a portal.", 0.8,
-            0.8, 0.8, true)
-    end)
-    bar.toggle = toggle
-
-    local call = CreateFrame("Button", "WootyPortalsOnCallSwitch", bar, "BackdropTemplate")
-    call:SetPoint("LEFT", toggle, "RIGHT", 4, 0)
-    skin(call, COLOR.panel)
-    call.text = label(call, "GameFontNormalSmall", "CENTER")
-    call.text:SetAllPoints()
-    call.text:SetText("On call")
-    call:SetScript("OnClick", function() ns.MageCalls.SetOnCall(not ns.onCall) end)
-    tooltip(call, function(tip)
-        tip:SetText("On call", 1, 1, 1)
-        tip:AddLine("List your town and destinations for Wooty players. You choose which calls to accept. Starting a shift closes your shop.", 0.8, 0.8, 0.8, true)
-    end)
-    bar.onCall = call
-
-    local title = label(bar, "GameFontNormalSmall")
-    title:SetPoint("TOPLEFT", toggle, "BOTTOMLEFT", 2, -3)
-    title:SetWordWrap(true)
-    bar.title = title
+    -- the header (2.3.0, Wooty Enchanting's): the Wooty logo and title on the
+    -- left; on the right the gear, AD, On call and the open/closed switch
+    -- (reflowBar places and sizes them); the shop's state and today's gold
+    -- on a line under it
+    local icon = bar:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(18, 18)
+    icon:SetPoint("TOPLEFT", 6, -6)
+    icon:SetTexture(ns.ICON)
+    icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    bar.icon = icon
+    local brand = label(bar, "GameFontNormal")
+    brand:SetPoint("LEFT", icon, "RIGHT", 6, 0)
+    brand:SetText(UI.TITLE)
+    bar.brand = brand
 
     local settings = CreateFrame("Button", nil, bar)
     bar.settings = settings
     settings:SetSize(16, 16)
-    settings:SetPoint("TOPRIGHT", -6, -7)
+    settings:SetPoint("TOPRIGHT", -7, -7)
     settings:SetNormalTexture("Interface\\Buttons\\UI-OptionsButton")
     settings:SetHighlightTexture("Interface\\Buttons\\UI-OptionsButton", "ADD")
     settings:RegisterForClicks("LeftButtonUp", "RightButtonUp")
@@ -1825,14 +2128,9 @@ function UI.Build()
         tip:AddLine("Right-click to hide this bar. /wooty bar brings it back.", 0.8, 0.8, 0.8, true)
     end)
 
-    bar.gold = label(bar, "GameFontNormalSmall", "RIGHT")
-    local ad = CreateFrame("Button", nil, bar, "BackdropTemplate")
-    ad:SetSize(26, 16)
+    local ad = flatButton(bar, "AD")
+    ad:SetSize(30, 20)
     ad:SetPoint("RIGHT", settings, "LEFT", -6, 0)
-    skin(ad, COLOR.panel)
-    ad.text = label(ad, "GameFontNormalSmall", "CENTER")
-    ad.text:SetAllPoints()
-    ad.text:SetText("AD")
     ad.text:SetTextColor(unpack(COLOR.accent))
     ad:SetScript("OnClick", function()
         UI.Advertise()
@@ -1856,7 +2154,39 @@ function UI.Build()
     bar.ad = ad
     UI.AdState()
 
-    bar.gold:SetPoint("RIGHT", ad, "LEFT", -6, 0)
+    local call = flatButton(bar, "On call", false, "WootyPortalsOnCallSwitch")
+    call:SetSize(56, 20)
+    call:SetPoint("RIGHT", ad, "LEFT", -4, 0)
+    call:SetScript("OnClick", function() ns.MageCalls.SetOnCall(not ns.onCall) end)
+    tooltip(call, function(tip)
+        tip:SetText("On call", 1, 1, 1)
+        tip:AddLine("List your town and destinations for Wooty players. You choose which calls to accept. Starting a shift closes your shop.", 0.8, 0.8, 0.8, true)
+    end)
+    bar.onCall = call
+
+    -- open / closed switch
+    local toggle = flatButton(bar, "Open shop")
+    toggle:SetSize(62, 20)
+    toggle:SetPoint("RIGHT", call, "LEFT", -4, 0)
+    toggle:SetScript("OnClick", function()
+        ns.Channel.OnClick()
+        ns.Shop.Toggle()
+    end)
+    tooltip(toggle, function(tip)
+        tip:SetText(ns.open and "Shop is open" or "Shop is closed", 1, 1, 1)
+        tip:AddLine("Click to " .. (ns.open and "stop" or "start") .. " inviting people who ask for a portal.", 0.8,
+            0.8, 0.8, true)
+    end)
+    bar.toggle = toggle
+
+    local title = label(bar, "GameFontHighlightSmall")
+    title:SetPoint("TOPLEFT", 8, -(TOP_H + 2))
+    title:SetWordWrap(true)
+    title:SetTextColor(0.8, 0.8, 0.8)
+    bar.title = title
+
+    bar.gold = label(bar, "GameFontNormalSmall", "RIGHT")
+    bar.gold:SetPoint("TOPRIGHT", -8, -(TOP_H + 2))
     bar.gold:SetTextColor(unpack(COLOR.gold))
 
     bar.empty = label(bar, "GameFontDisableSmall")
@@ -1864,9 +2194,12 @@ function UI.Build()
     bar.empty:SetText("No portal spells found on this character.")
     bar.empty:Hide()
 
-    ticketFrame = CreateFrame("Frame", "WootyPortalsTickets", bar)
+    -- the customer list: its own panel under the bar (2.3.0, Wooty Enchanting's)
+    ticketFrame = CreateFrame("Frame", "WootyPortalsTickets", bar, "BackdropTemplate")
     ticketFrame:SetPoint("TOPLEFT", bar, "BOTTOMLEFT", 0, -2)
     ticketFrame:SetSize(WIDTH, 1)
+    skin(ticketFrame, COLOR.bg)
+    ticketFrame:SetBackdropColor(COLOR.bg[1], COLOR.bg[2], COLOR.bg[3], barAlpha())
     ticketFrame:Hide()
     -- the column headings (2.2.0, idea from Khromium)
     heads = CreateFrame("Frame", nil, ticketFrame)
@@ -1878,7 +2211,7 @@ function UI.Build()
     heads.status:SetText("Status")
     bar.heads = heads
     local clear = CreateFrame("Button", nil, heads)
-    clear:SetPoint("RIGHT", -4, 0)
+    clear:SetPoint("RIGHT", -LIST_INSET, 0)
     clear:SetSize(70, 14)
     clear.text = label(clear, "GameFontNormalSmall", "RIGHT")
     clear.text:SetAllPoints()
@@ -1888,6 +2221,11 @@ function UI.Build()
     clear:Hide()
     heads.clear = clear
     positionHeads(WIDTH, minimumColumns())
+
+    -- a new window size or UI scale changes the room for the list
+    UIParent:HookScript("OnSizeChanged", function()
+        if bar and reflowBar(true) then applyNames() end
+    end)
 
     bar:SetShown(ns.db.barShown)
     UI.LayoutPortals()
@@ -2173,7 +2511,7 @@ local function dialog(name)
     icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
     local title = label(titleBar, "GameFontNormalLarge")
     title:SetPoint("LEFT", icon, "RIGHT", 8, 0)
-    title:SetText("|cff69ccf0Wooty|r |cffffffffPortals|r")
+    title:SetText(UI.TITLE)
     return frame, titleBar, title
 end
 
@@ -2217,7 +2555,7 @@ local function createPrompt()
     prompt.join:SetScript("OnClick", function()
         answer(prompt.onJoin)
     end)
-    prompt.notNow = promptButton("Not now", COLOR.panel, { 0.16, 0.19, 0.25, 1 }) -- the settings window's hover
+    prompt.notNow = promptButton("Not now", COLOR.panel, COLOR.hover)
     prompt.notNow:SetSize(PROMPT_TEXT_W - joinWidth - 8, 28)
     prompt.notNow:SetPoint("TOPLEFT", prompt.join, "TOPRIGHT", 8, 0)
     prompt.notNow:SetScript("OnClick", function()
@@ -2314,10 +2652,10 @@ local function newsScrollBar(scroll, parent)
     slider:SetPoint("TOPLEFT", 0, -17)
     slider:SetPoint("BOTTOMRIGHT", 0, 17)
     local thumb = slider:CreateTexture(nil, "ARTWORK")
-    thumb:SetColorTexture(0.29, 0.41, 0.50, 1)
+    thumb:SetColorTexture(unpack(COLOR.thumb))
     slider:SetThumbTexture(thumb)
     local grip = slider:CreateTexture(nil, "OVERLAY")
-    grip:SetColorTexture(0.56, 0.66, 0.73, 1)
+    grip:SetColorTexture(unpack(COLOR.grip))
     grip:SetSize(6, 2)
     grip:SetPoint("CENTER", thumb, "CENTER")
     slider:SetScript("OnValueChanged", function(_, value) scroll:SetVerticalScroll(value) end)
@@ -2385,9 +2723,9 @@ local function createNews()
         for _, entry in ipairs(release) do
             local note = type(entry) == "string" and entry or entry[role]
             if note then
-                lines[#lines + 1] = "|cff69ccf0-|r " .. (type(note) == "string" and note or note.text)
+                lines[#lines + 1] = "|cff" .. UI.ACCENT_HEX .. "-|r " .. (type(note) == "string" and note or note.text)
                 if type(note) == "table" and note.open then
-                    local action = promptButton(note.button, COLOR.panel, { 0.16, 0.19, 0.25, 1 }, section)
+                    local action = promptButton(note.button, COLOR.panel, COLOR.hover, section)
                     action:SetPoint("TOPLEFT", previous, "BOTTOMLEFT", 0, -6)
                     action:SetScript("OnClick", function()
                         UI.ReadNews()
@@ -2409,7 +2747,7 @@ local function createNews()
         UI.ReadNews()
         news:Hide()
     end)
-    news.history = promptButton("Show all versions", COLOR.panel, { 0.16, 0.19, 0.25, 1 }, news)
+    news.history = promptButton("Show all versions", COLOR.panel, COLOR.hover, news)
     news.history:SetPoint("TOPLEFT", news.ok, "TOPRIGHT", 8, 0)
     news.history:SetScript("OnClick", function()
         UI.WhatsNew(news.mode == "all" and "latest" or "all")
