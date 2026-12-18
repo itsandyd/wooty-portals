@@ -791,6 +791,8 @@ local function buildMessages(page)
         end
         messageField(page, entry[1])
     end
+    check(page, "Block players who go through without tipping", db, "autoBlockNonTippers", 1,
+        "Off unless you tick it. A few seconds after someone goes through your portal without a tip, they go on your block list (Targeting) and aren't invited again. They aren't told. Food and water orders, players you invited by hand, friends, guildmates and Finder calls are left alone. If they tip you later, the block is lifted. /wooty unblock <name> undoes it.")
 
     button(page, "Restore default messages", 190, function()
         for key in pairs(db.messages) do

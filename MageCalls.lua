@@ -737,6 +737,17 @@ function M.PortalState(ticket, unit, cast)
     return "invalid"
 end
 
+-- Whether this party member is at a portal city, by map ID rather than its
+-- name, so any client language works (the auto-block's evidence, 2.4.0).
+function M.ArrivedAt(destination, unit)
+    local map = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit(unit)
+    if ns.IsSecret(map) or not map then return false end
+    if destination == "Dalaran" then return dalaranState(unit, map) == "arrived" end
+    local settlement = M.SettlementNames[destination]
+    if settlement then return settlementState(unit, map, settlement) == "arrived" end
+    return mapCity(map) == destination
+end
+
 function M.PortalOpened(c, cast)
     c.state = "portal"
     send(c, "P", { state = "portal" }, function()

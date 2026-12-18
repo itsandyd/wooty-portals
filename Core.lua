@@ -2,13 +2,20 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.3.1"
+ns.VERSION = "2.4.0"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.4.0",
+        { mage = {
+            text = "New option in Settings: automatically block players who go through your portal without tipping (off by default). Tick \"Block players who go through without tipping\" at the bottom of the Messages page. If they tip you later, the block is lifted.",
+            button = "Messages settings", open = function() ns.Options.Toggle("messages") end,
+          } },
+    },
     {
         version = "2.3.1",
         "Right-clicking a mage on the leaderboard no longer hides them, and anyone you hid comes back.",
@@ -371,6 +378,8 @@ local DEFAULTS = {
 
     send = { invite = true, portalUp = true, inviteOpen = true, inviteClosing = true, lastCall = true, inviteNoDest = true, tip = true, noTip = true, farewell = false,
              wrongCity = true, stock = true, promo = false, recruit = true, busy = true, queued = true, order = true, unpaid = false },
+    -- block someone who went through without tipping, UNPAID_WAIT s later (2.4.0); off unless ticked, never turned on for anyone
+    autoBlockNonTippers = false,
     messages = {
         invite = "Wooty woot! Your portal to %destination% is spinning up, come on over. I'm in %location%! Tips start at %price%, pay what you like.",
         inviteOpen = "Wooty woot! Portal to %destination% is open, come on over. I'm in %location%!",

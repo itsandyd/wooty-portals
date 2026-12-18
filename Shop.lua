@@ -18,6 +18,8 @@ local MANA_CLASSES = { MAGE = true, PRIEST = true, WARLOCK = true, DRUID = true,
 
 ns.afkCount = 0
 ns.portalOpenUntil = {} -- [cityKey] = GetTime() when the portal despawns
+ns.paidAt = {} -- [block key] = time() they last paid you, this session (Shop.NotePaid)
+ns.bnFriends = {} -- [block key] = true for Battle.net friends who whispered you, this session
 local adFrom = 0 -- GetTime() the repeat advert counts from, with the last advert (see Shop.AdRepeatState)
 local runesOutSaid = false -- "out of runes" was printed for a skipped invite; cleared once there are runes again
 
@@ -524,11 +526,17 @@ function Shop.Block(name, reason)
     if key == "" then
         return false
     end
-    if ns.db.blocked[key] then
-        ns.Print(tostring(ns.db.blocked[key].name) .. " is already blocked.")
+    reason = (reason or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local entry = ns.db.blocked[key]
+    if entry and entry.auto then -- blocked by the auto-block: now yours, so a later tip no longer lifts it
+        entry.auto, entry.who, entry.at, entry.reason = nil, nil, time(), reason
+        ns.Print("Blocked " .. tostring(entry.name) .. ". A tip won't lift this block. /wooty unblock " .. tostring(entry.name)
+            .. " undoes it.")
+        return true
+    elseif entry then
+        ns.Print(tostring(entry.name) .. " is already blocked.")
         return false
     end
-    reason = (reason or ""):gsub("^%s+", ""):gsub("%s+$", "")
     ns.db.blocked[key] = { name = typed, at = time(), reason = reason }
     if ns.MageCalls then ns.MageCalls.SettingsChanged() end
     ns.Print("Blocked " .. typed .. (reason ~= "" and (" (" .. reason .. ")") or "") .. ". /wooty unblock " .. typed
@@ -1858,7 +1866,7 @@ local function environment(sender, message, class, level)
         myZone = ns.MyZone(),
         mySubzone = subzone,
         destEnabled = ns.DestEnabled,
-        sender = sender,
+        sender = sender and (sender:match("^([^%-]+)") or sender), -- the block list is keyed by short name, realm or not
         message = message,
         class = class,
         level = level,
@@ -2449,8 +2457,6 @@ end
 
 local bnSkipped = {} -- [account ID] = time() of the last "can't invite" line, this session only
 function Shop.OnBattleNetWhisper(text, guid, accountID, isMobile)
-    local intake = shopIntake()
-    if not intake and not (ns.onCall and (next(ns.tickets) or ns.queue[1])) then return end
     if ns.ChatLocked() or ns.IsSecret(text, guid, accountID, isMobile) or type(text) ~= "string"
         or type(accountID) ~= "number" or not C_BattleNet then
         return
@@ -2459,6 +2465,10 @@ function Shop.OnBattleNetWhisper(text, guid, accountID, isMobile)
     if isMobile ~= true then
         ok, name, fullName, playerGuid = pcall(battleNetCharacter, accountID, guid)
     end
+    -- a Battle.net friend is never auto-blocked, even one who whispered while the shop was closed
+    if ok and name then ns.bnFriends[ns.BlockKey(fullName)] = true end
+    local intake = shopIntake()
+    if not intake and not (ns.onCall and (next(ns.tickets) or ns.queue[1])) then return end
     if ok and name then
         Shop.OnChat("CHAT_MSG_WHISPER", text, fullName, nil, nil, nil, nil, nil, nil, nil, nil, nil, playerGuid)
         return
@@ -2602,6 +2612,8 @@ end
 local function observePortal(ticket, unit, cast)
     if not cast or ticket.travelled or ticket.forOrder and not ticket.dest then return end
     if not canReachPortal(ticket, unit, cast) then return end
+    local seen = unit and UnitIsVisible(unit)
+    if seen and not ns.IsSecret(seen) then ticket.nearAt = GetTime() end -- in sight as it opens (the auto-block's evidence)
     if ticket.portal ~= cast then
         ticket.portal = cast
         if ticket.call then ns.MageCalls.PortalOpened(ticket.call, cast) end
@@ -2764,13 +2776,16 @@ local function arrived(ticket)
     end
 end
 
-local function markTravelled(ticket)
+-- sure: they were seen in the portal's own city while it was still open, the
+-- only evidence the auto-block acts on
+local function markTravelled(ticket, sure)
     ticket.travelled = true
     if ticket.call then ns.MageCalls.Travelled(ticket) end
     ns.Stats.Funnel("travelled")
     ns.afkCount = 0
     if ticket.paid == 0 then
         freeRide(ticket, true)
+        if sure and ns.db.autoBlockNonTippers then Shop.AutoBlockLater(ticket, findUnit(ticket.fullName or ticket.name)) end
     end
     if ticket.paid == 0 and ns.db.send.unpaid and not ticket.unpaidSent then -- went through without a tip (1.1.9)
         -- asked UNPAID_WAIT s later, still unpaid, so a trade still settling (its
@@ -2816,7 +2831,10 @@ local function watchTicket(ticket, now)
     local state = "ordinary"
     if cast and ns.MageCalls then state = ns.MageCalls.PortalState(ticket, unit, cast) end
     if cast and state ~= "ordinary" then
-        if state == "arrived" then markTravelled(ticket); return end
+        if state == "arrived" then -- a settlement (Stonard, Theramore) or a Finder call
+            markTravelled(ticket, not ticket.call and ticket.src ~= "CALL" and (ticket.nearAt or 0) >= cast.expires - 60)
+            return
+        end
         if state == "invalid" or visible and cast.origin ~= portalOrigin() then ticket.portal = nil end
     end
     if visible then
@@ -2824,6 +2842,7 @@ local function watchTicket(ticket, now)
             observePortal(ticket, unit, openPortal(ticket.dest))
         end
         ticket.seenNear = true
+        ticket.nearAt = GetTime() -- the auto-block needs them seen here after the portal opened
         ticket.awaySince = nil
         ticket.place = nil
         return
@@ -2845,7 +2864,11 @@ local function watchTicket(ticket, now)
         if cast and state == "ordinary" and cast.origin == portalOrigin()
             and not (ticket.forOrder and not ticket.dest)
             and (elsewhere or (elsewhere == nil and now - ticket.awaySince > 20)) then
-            markTravelled(ticket)
+            local dest = cast.destination -- the portal they had, and still wanting that city
+            markTravelled(ticket, elsewhere and cast.expires + 5 > GetTime() and dest ~= nil
+                and (ticket.nearAt or 0) >= cast.expires - 60 and (ticket.dest == nil or ticket.dest == dest)
+                and (placeName == dest or ns.CityForZone(placeName) == dest
+                    or ns.MageCalls and ns.MageCalls.ArrivedAt(dest, unit)))
         end
     elseif elsewhere and ticket.place then
         ticket.place = placeName or ticket.place -- the heads-up is checkZone's job
@@ -2940,6 +2963,115 @@ end
 ---------------------------------------------------------------------------
 local trade
 
+---------------------------------------------------------------------------
+-- Auto-block (2.4.0, off unless ticked in Settings > Messages): someone who
+-- went through without tipping is blocked once UNPAID_WAIT s have passed
+-- (longer while a trade is open or settling) if they still haven't paid.
+-- These blocks are marked auto, and only they are lifted by a later tip.
+---------------------------------------------------------------------------
+-- Why no tip was expected from this ticket, or nil when one was: a sample
+-- row, a Finder call or ride, a food and water order, someone you invited by
+-- hand (or who was already in your group), a friend or a guildmate.
+function Shop.TipExempt(ticket, unit)
+    if ticket.demo then return "demo" end
+    if ticket.call or ticket.src == "CALL" then return "call" end
+    if ticket.forOrder then return "order" end
+    if ticket.manual then return "manual" end
+    if ns.bnFriends[ns.BlockKey(ticket.fullName or ticket.name)] then return "friend" end
+    local function yes(fn, ...)
+        if type(fn) ~= "function" then return false end
+        local ok, result = pcall(fn, ...)
+        return ok and result and not ns.IsSecret(result) and true or false
+    end
+    local guid = unit and yes(UnitGUID, unit) and UnitGUID(unit) or ticket.guidSeen
+    ticket.guidSeen = guid or nil -- kept for the check just before the block, when they may have left
+    if unit and yes(UnitIsInMyGuild, unit) or guid and yes(IsGuildMember, guid) then return "guild" end
+    if guid and (C_FriendList and yes(C_FriendList.IsFriend, guid)
+        or C_BattleNet and yes(C_BattleNet.GetAccountInfoByGUID, guid)) then
+        return "friend"
+    end
+end
+
+-- Anyone who paid you this session, by block key: a tip after their ticket
+-- closed, one paid while waiting in the queue, or a trade that couldn't tell
+-- two buyers apart all stop an auto-block.
+function Shop.NotePaid(name)
+    local key = ns.BlockKey(name)
+    if key ~= "" then ns.paidAt[key] = time() end
+end
+
+-- When this block key last paid, counting a trade that named only their
+-- first name ("First" for First Last, as Forever's trade window can).
+function Shop.PaidAt(key)
+    local first = key:match("^(%S+) ")
+    return math.max(ns.paidAt[key] or 0, first and ns.paidAt[first] or 0)
+end
+
+-- Who an auto-block is for: the full address, with this realm's scope when
+-- the client names no realm, so a namesake elsewhere can't lift it.
+function Shop.PayerKey(name)
+    local T = ns.Transport
+    local key = T.Key(name) or ns.BlockKey(name)
+    return key:find("-", 1, true) and key or key .. T.UnnamedRealmScope()
+end
+
+function Shop.AutoBlockLater(ticket, unit)
+    if ticket.autoBlockAsked or Shop.TipExempt(ticket, unit) then return end
+    ticket.autoBlockAsked = true
+    local waits = 0
+    local function check()
+        local key = ns.BlockKey(ticket.fullName or ticket.name)
+        if ticket.paid > 0 or not ns.db.autoBlockNonTippers or Shop.PaidAt(key) > 0 then return end
+        if trade and waits < 12 then -- a trade is open or settling: give it time, a minute at most
+            waits = waits + 1
+            C_Timer.After(UNPAID_WAIT, check)
+            return
+        end
+        if key == "" or ns.db.blocked[key] or Shop.TipExempt(ticket, findUnit(ticket.fullName or ticket.name)) then
+            return
+        end
+        ns.db.blocked[key] = { name = ticket.name, at = time(), reason = "went through without tipping (auto-block)",
+                               auto = true, who = Shop.PayerKey(ticket.fullName or ticket.name) }
+        if ns.MageCalls then ns.MageCalls.SettingsChanged() end
+        ns.Print(ticket.name .. " went through without tipping and is now blocked. /wooty unblock " .. ticket.name
+            .. " undoes it.")
+        refreshUI()
+    end
+    C_Timer.After(UNPAID_WAIT, check)
+end
+
+-- They tipped after all: an auto-block is lifted. A block you made stays, and
+-- so does one for a namesake from another realm.
+-- resolved: who the trade itself took a first-name-only payer to be, if anyone.
+function Shop.TippedAfterBlock(name, resolved)
+    Shop.NotePaid(name)
+    local key = ns.BlockKey(name)
+    local entry = key ~= "" and ns.db.blocked[key]
+    local payer = Shop.PayerKey(name)
+    if entry and key ~= "" then -- "First" is also how a First Snow trade can read: lift neither if both are blocked
+        for other, candidate in pairs(ns.db.blocked) do
+            if type(candidate) == "table" and candidate.auto and other:sub(1, #key + 1) == key .. " " then return end
+        end
+    elseif key ~= "" then -- only their first name: the one auto-block it can be, if just one
+        local found
+        for other, candidate in pairs(ns.db.blocked) do
+            if type(candidate) == "table" and candidate.auto and other:sub(1, #key + 1) == key .. " " then
+                if found then return end
+                found, entry = other, candidate
+            end
+        end
+        if not found then return end
+        payer = found .. payer:sub(#key + 1) -- their full name, on the payer's own realm
+        key = found
+    end
+    -- a trade that took "First" to be another First doesn't lift this one's block
+    if resolved and ns.BlockKey(resolved) ~= key then return end
+    if type(entry) ~= "table" or not entry.auto or entry.who and entry.who ~= payer then return end
+    ns.db.blocked[key] = nil
+    if ns.MageCalls then ns.MageCalls.SettingsChanged() end
+    ns.Print(tostring(entry.name) .. " tipped you, so their auto-block is lifted.")
+end
+
 local function isGoodsSale(order)
     if order and not order.dest and (order.forOrder or order.orderOnly) then
         return true
@@ -2977,6 +3109,10 @@ local function snapshotFillLevels(current)
 end
 
 local function completeTrade(current)
+    if current and current.ambiguous and not current.done and (current.money or 0) > 0 and current.name then
+        current.done = true -- whoever paid, no auto-block for any buyer it could have been (Shop.PaidAt)
+        Shop.NotePaid(current.name)
+    end
     if not current or current.done or current.ambiguous then
         return
     end
@@ -3014,6 +3150,13 @@ local function completeTrade(current)
     local goodsOnly = current.goodsOnly
     if goodsOnly == nil then goodsOnly = isGoodsSale(current.entry) end
     local money = current.money or 0
+    if money > 0 and current.raw then Shop.NotePaid(current.raw) end -- as the trade window named them
+    -- a trade naming only "First" lifts an auto-block only if it can be just one First's
+    local payer, resolved = current.target or current.name, nil
+    if current.raw and ns.BlockKey(current.raw) ~= ns.BlockKey(payer or "") then
+        payer, resolved = current.raw, current.entry and (current.target or current.name)
+    end
+    if money > 0 and payer then Shop.TippedAfterBlock(payer, resolved) end
     if not current.entry and not shopIntake() then
         -- An unrelated trade while intake is closed has no customer reservation.
         if money > 0 then
@@ -3551,7 +3694,7 @@ local function onTradeShow()
         target = shortName(entry.fullName or entry.name) .. (name:match("(%-.+)$") or "")
     end
     tradeAsk.answered(true, name)
-    trade = { name = entry and entry.name or (name and shortName(name)), target = target,
+    trade = { name = entry and entry.name or (name and shortName(name)), target = target, raw = name,
               ambiguous = ambiguous, money = 0, fills = {} }
     associateTrade(trade, entry)
     readTradeMoney()
@@ -5289,6 +5432,7 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
             ticket.paid = ticket.paid + money
             freeRide(ticket, false)
         end
+        if buyer and command == "tip" then Shop.TippedAfterBlock(buyer) end
         ns.Print(string.format("Logged %s from %s. Today: |cffffd100%s|r.", ns.Money(money), name,
             ns.Money((ns.Stats.Today()))))
         refreshUI()
