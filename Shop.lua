@@ -1462,15 +1462,18 @@ local function noneText(part)
     return "No " .. (part.cap and ("level " .. part.cap .. " ") or "") .. part.kind .. " in your bags."
 end
 
--- For %stock% in the order whisper: "2 stacks of level 55 water (30s per 20)";
--- only what's in the bags, nil when there's nothing to give.
+-- For %stock% in the order whisper: "7 stacks of level 55 water (30s per 20)";
+-- the full stacks in the bags for each kind asked for (ticked to sell, not
+-- locked, within the order's level), not the count asked for; nil when there's
+-- nothing to give.
 function Shop.OrderStock(entry)
     local parts = {}
-    for _, part in ipairs(orderPlan(entry)) do
-        local best = part.items[1]
+    for _, kind in ipairs(ORDER_KINDS) do
+        local stacks = entry.order and entry.order[kind] and stacksFor(kind, orderCap(entry, kind))
+        local best = stacks and stacks[1]
         if best then
-            local text = part.want .. (part.want == 1 and " stack of " or " stacks of ")
-                .. (best.level > 0 and ("level " .. best.level .. " " .. part.kind) or best.name)
+            local text = #stacks .. (#stacks == 1 and " stack of " or " stacks of ")
+                .. (best.level > 0 and ("level " .. best.level .. " " .. kind) or best.name)
             if best.price > 0 then
                 text = text .. " (" .. ns.Money(best.price) .. " per 20)"
             end

@@ -2,13 +2,17 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.4.1"
+ns.VERSION = "2.4.3"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.4.3",
+        { mage = "The automatic reply to a food or water order now says how many full stacks you really have in your bags, instead of repeating the number they asked for." },
+    },
     {
         version = "2.4.1",
         "If you're in 10 chat channels (the game's limit), Wooty now tells you once that it couldn't join its hidden channel, and the leaderboard warns that you may miss updates. Leave a channel, then type /wooty net on to fix it.",
