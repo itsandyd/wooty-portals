@@ -5342,10 +5342,23 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
         return
     elseif command == "net" then
         local word = rest:lower()
+        ns.Net.justNoticed = false
         if word == "on" or word == "off" then ns.Net.Set(word == "on") end
-        ns.Print(ns.Net.On()
-            and "Sharing data with other Wooty players in the background (hidden WootyNet channel). /wooty net off stops it."
-            or "Background sharing with other Wooty players is off. /wooty net on turns it back on.")
+        local state = ns.Net.State()
+        if state == "full" then
+            -- Net.Join's own limit line, if it just printed, already says this.
+            if not ns.Net.justNoticed then
+                ns.Print("WootyNet couldn't join: the game's " .. ns.Net.MAX .. "-channel limit was reached. If you're still at the limit, leave a channel. Then type /wooty net on.")
+            end
+        elseif state == "joined" then
+            ns.Print("Sharing data with other Wooty players in the background (hidden WootyNet channel). /wooty net off stops it.")
+        elseif state == "off" then
+            ns.Print("Background sharing with other Wooty players is off. /wooty net on turns it back on.")
+        elseif state == "left" or state:find("^refused") then
+            ns.Print("WootyNet isn't joined (" .. state .. "), and Wooty won't try again by itself this session. Type /wooty net on to try now.")
+        else
+            ns.Print("Background sharing with other Wooty players is on; the hidden WootyNet channel isn't joined yet (" .. state .. "). /wooty net off stops it.")
+        end
         return
     elseif command == "share" and not ns.customerMode then
         local word = rest:lower()

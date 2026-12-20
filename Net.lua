@@ -158,10 +158,16 @@ function Net.Join(fromClick, force)
         Net.Schedule() -- too early to take a slot; the wait joins when it's time
         return
     end
-    -- At the game's limit, say nothing and keep the other routes. The next
-    -- login, or /wooty net on after leaving a channel, tries again.
+    -- At the game's limit: say so once a session (a silent miss left boards
+    -- stale for days) and keep the other routes. The next login, or
+    -- /wooty net on after leaving a channel, tries again.
     if joinedCount() >= Net.MAX then
         session.state = "full"
+        if not session.fullNoticed then
+            session.fullNoticed, Net.justNoticed = true, true
+            ns.Print("You're in " .. Net.MAX .. " chat channels, the game's limit, so Wooty Portals couldn't join its hidden channel, WootyNet."
+                .. " The leaderboard and On call may miss other mages. Leave a channel, then type /wooty net on.")
+        end
         return
     end
     local join = JoinTemporaryChannel or JoinChannelByName
@@ -226,7 +232,11 @@ end
 function Net.Set(on)
     ns.char.wootyNet = on and true or false
     if on then
+        -- A fresh try: drop an old off, left, refused or full state; a join
+        -- still in flight keeps "joining" so its timeout settles it.
         session.stopped = false
+        -- Already joined stays joined (in lockdown Slot() can't check).
+        if session.state ~= "joined" then session.state = session.joining and "joining" or "waiting" end
         Net.Join(true, session.capReached)
     else
         session.needsClick, session.state = false, "off"
@@ -261,6 +271,7 @@ local function notice(kind, _, _, channelName, _, _, _, _, baseName)
         -- Turned off, /leave or a kick: not again this session.
         stop(Net.On() and "left" or "off")
     elseif REFUSED[kind] then
+        session.joining = false -- settled: /wooty net on can try again at once
         stop("refused: " .. REFUSED[kind])
     end
 end

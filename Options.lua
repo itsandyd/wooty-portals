@@ -1251,6 +1251,12 @@ local function buildBoard(page, closeBoard)
         nextPage:SetEnabled(number < last)
         local message = ("%d %s sharing · page %d/%d\nMages you've met. Only Wooty users who turned sharing on. Numbers are self-reported."):format(
             #rows, #rows == 1 and "mage" or "mages", number, last)
+        -- WootyNet was refused a slot at the channel limit and no other data
+        -- channel is usable. Never during chat lockdown: channel APIs are off limits.
+        local lockdown = ns.ChatLocked() or (InChatMessagingLockdown and InChatMessagingLockdown())
+        if not lockdown and ns.Net.State() == "full" and not ns.Transport.ChannelLabels().CHANNEL then
+            message = message .. "\nWootyNet couldn't join (the game's " .. ns.Net.MAX .. "-channel limit), so you may miss updates. If you're still at the limit, leave a channel. Then type /wooty net on."
+        end
         if summary:GetText() ~= message then
             summary:SetText(message)
             footer.Reflow()
