@@ -1462,7 +1462,7 @@ local function noneText(part)
     return "No " .. (part.cap and ("level " .. part.cap .. " ") or "") .. part.kind .. " in your bags."
 end
 
--- For %stock% in the order whisper: "7 stacks of level 55 water (30s per 20)";
+-- For %stock% in the order whisper: "7 stacks of water, up to level 55 (30s per 20)";
 -- the full stacks in the bags for each kind asked for (ticked to sell, not
 -- locked, within the order's level), not the count asked for; nil when there's
 -- nothing to give.
@@ -1473,7 +1473,7 @@ function Shop.OrderStock(entry)
         local best = stacks and stacks[1]
         if best then
             local text = #stacks .. (#stacks == 1 and " stack of " or " stacks of ")
-                .. (best.level > 0 and ("level " .. best.level .. " " .. kind) or best.name)
+                .. (best.level > 0 and (kind .. ", up to level " .. best.level) or best.name)
             if best.price > 0 then
                 text = text .. " (" .. ns.Money(best.price) .. " per 20)"
             end

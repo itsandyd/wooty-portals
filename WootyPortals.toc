@@ -2,7 +2,7 @@
 ## Title: |cff69ccf0Wooty|r Portals
 ## Notes: Portal shop assistant: checkbox targeting, auto-invite, portal announcements, food and water stock, and sales stats.
 ## Author: Wooty
-## Version: 2.4.3
+## Version: 2.4.4
 ## IconTexture: Interface\AddOns\WootyPortals\Media\wooty-portals.tga
 ## AddonCompartmentFunc: WootyPortals_OnAddonCompartmentClick
 ## AddonCompartmentFuncOnEnter: WootyPortals_OnAddonCompartmentEnter
