@@ -2,13 +2,17 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.4.4"
+ns.VERSION = "2.4.5"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.4.5",
+        { mage = "With \"Invite food and water buyers\" on, someone who orders food or water and says they're in another city (\"WTB water in UC\") is no longer invited. They get an order row instead, so you can go to them." },
+    },
     {
         version = "2.4.4",
         { mage = "The food and water order reply now reads \"3 stacks of water, up to level 55\", since your stacks can be different levels." },

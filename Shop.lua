@@ -1970,12 +1970,26 @@ end
 
 local levelNotes = {} -- per buyer, the last out-of-reach note and when: each order is noted once
 
+-- An order that says where they are ("wtb water in uc") and it isn't here,
+-- with "Skip people who say they're somewhere else" on (2.4.5). Read by the
+-- portal check itself (Match.Decide's "origin"), so city names, towns and
+-- districts count as they do for a portal request.
+local function orderElsewhere(origin, name, text)
+    if not origin or not ns.db.skipOtherOrigin then
+        return false
+    end
+    local env = environment(name, text)
+    env.db = { skipOtherOrigin = true } -- only the place check: a plain request as far as the rest goes
+    local _, code = ns.Match.Decide({ service = true, intent = true, origin = origin }, "WHISPER", env)
+    return code == "origin"
+end
+
 -- Settings, "Invite food and water buyers": someone who orders food or water
 -- without asking for a portal is invited as a portal buyer would be, with the
 -- same skipped classes, cooldown and room (runes aside: water needs none). No
--- room, people waiting, or an invite the game didn't send: false, and they get
--- the order row as before. Returns the ticket.
-local function inviteForOrder(name, sender, class, src, text, order, mage)
+-- room, people waiting, somewhere else, or an invite the game didn't send:
+-- false, and they get the order row as before. Returns the ticket.
+local function inviteForOrder(name, sender, class, src, text, order, mage, origin)
     local history = historyKey(sender)
     if not ns.db.inviteOrders or (class and ns.db.skipClasses[class] and mage ~= "buyer") or Shop.HeldOff(sender)
         or busyLine.invitedRecently(history) or ns.queue[1] then
@@ -1994,6 +2008,9 @@ local function inviteForOrder(name, sender, class, src, text, order, mage)
             ns.Print(note)
         end
         levelNotes[history] = { note = note, at = time() }
+        return nil
+    end
+    if orderElsewhere(origin, name, text) then -- after the level note, which still shows (2.4.5)
         return nil
     end
     local ticket = invite({ name = name, fullName = sender, class = class, src = src, message = text })
@@ -2224,7 +2241,7 @@ function Shop.OnChat(event, text, sender, ...)
         end
         -- no portal wanted, but maybe food or water
         local order = not Shop.IsBlocked(name) and readOrder(text, src, false, code, class, mage)
-        if order and not inviteForOrder(name, sender, class, src, text, order, mage) then
+        if order and not inviteForOrder(name, sender, class, src, text, order, mage, parsed.origin) then
             orderRow(name, sender, class, src, text, order)
         end
         return
