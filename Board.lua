@@ -16,6 +16,12 @@ local nextRequest, pending = 0, {}
 local askedAt, relayCounts = nil, {}
 local latestPublication
 local started, changes = false, 0
+-- 2.5.0 shared board (docs/shared-board-design.md): sbRoot = WootyPortalsDB.sharedBoards,
+-- entries = this scope's characters, mine = this character's entry, index =
+-- the other characters' saved copies, read once at login.
+local sbRoot, entries, mine, myKey, index
+local recoverMissing
+local SHARED_PASSED_CAP = 2000
 
 -- Counts sharing changes this session, so a stale tour draft can't undo a later one.
 function Board.Changes() return changes end
@@ -69,11 +75,407 @@ local function countTip(copper, buyer, week)
     end
 end
 
+local function localPeer(name)
+    return realm and realmOf(T.Key(name)) == realm
+end
+
+-- Saved data from older versions or other characters is checked once at
+-- login, before any rule reads it. A repair may hide a row, never show one.
+local TOTALS = { "lifeTips", "lifeCopper", "buyers", "weekTips", "weekCopper" }
+local function finite(v) return type(v) == "number" and v == v and v > -math.huge and v < math.huge end
+local function whole(v) return finite(v) and v >= 0 and v == math.floor(v) end
+local function goodTime(v) return finite(v) and v >= WOW_LAUNCH and v <= now() + DAY end
+-- The key must be its own name's, on this realm, so checks (by key) and
+-- packets (by name) mean the same mage.
+local function ownedBy(key, name)
+    return type(key) == "string" and type(name) == "string" and T.Key(name) == key and localPeer(name) or false
+end
+local function goodVia(entry)
+    return type(entry.via) == "string" and localPeer(entry.via) and entry.viaKey == T.Key(entry.via)
+end
+
+-- hide: [mage key] = { seen }: rows of that mage seen at or before are hidden on every board.
+local function noteHide(list, key, seen)
+    if not list or type(key) ~= "string" or key == "" then return end
+    local h = list[key]
+    if not h or h.seen < seen then list[key] = { seen = seen } end
+end
+
+-- hidePassed: [mage key] = { [relayer key] = { seen, via } }. Blocking the
+-- relayer lifts it, as for passed-on withdrawals. Past the cap the oldest
+-- goes and raises passedFloor, which hides older rows from other characters.
+local function notePassed(entry, key, seen, via)
+    if not entry or type(key) ~= "string" or key == "" then return end
+    local viaKey = type(via) == "string" and T.Key(via)
+    if not viaKey then return noteHide(entry.hide, key, seen) end
+    local byVia = entry.hidePassed[key] or {}
+    entry.hidePassed[key] = byVia
+    local h = byVia[viaKey]
+    if h and h.seen >= seen then return end
+    byVia[viaKey] = { seen = seen, via = via }
+    local count, oldK, oldV, oldSeen = 0, nil, nil, nil
+    for k, list in pairs(entry.hidePassed) do
+        for v, g in pairs(list) do
+            count = count + 1
+            if not oldSeen or g.seen < oldSeen then oldK, oldV, oldSeen = k, v, g.seen end
+        end
+    end
+    if count > SHARED_PASSED_CAP then
+        entry.passedFloor = math.max(entry.passedFloor or 0, oldSeen)
+        -- passedFloor hides other characters' older rows. One this
+        -- character heard itself stays hidden through a plain hide (which
+        -- blocking the relayer no longer lifts: overflow only ever hides more).
+        local pushed = entry.hidePassed[oldK][oldV]
+        local direct = entry == mine and cache and type(cache.rows) == "table" and cache.rows[oldK]
+        if type(direct) == "table" and finite(direct.seen) and direct.seen <= pushed.seen then
+            noteHide(entry.hide, oldK, pushed.seen)
+        end
+        entry.hidePassed[oldK][oldV] = nil
+        if not next(entry.hidePassed[oldK]) then entry.hidePassed[oldK] = nil end
+    end
+end
+
+-- A withdrawal this character's last saved copy held that its cache no
+-- longer has (older versions drop markers past their list size) goes into
+-- the hide lists, kind for kind: a passed-on one never stands in for a
+-- first-hand one. Run at login, before anything is shown, and at logout.
+recoverMissing = function(stamp)
+    local prev = mine and mine.copy
+    if type(prev) ~= "table" or not cache then return end
+    -- As in the R handler, a first-hand row heard at or after a withdrawal ends it.
+    local function newerRow(key, seen)
+        local r = cache.rows[key]
+        return r ~= nil and r.seen >= seen
+    end
+    local function firstHand(key, g)
+        local have = cache.withdrawn[key]
+        if stamp - g.seen >= EXPIRY or newerRow(key, g.seen) or (have and have.seen >= g.seen) then return end
+        noteHide(mine.hide, key, g.seen)
+    end
+    local function passedOn(key, g)
+        if stamp - g.seen >= EXPIRY or newerRow(key, g.seen) then return end
+        local have, d = cache.passed[key], cache.rows[key]
+        local viaKey = type(g.via) == "string" and T.Key(g.via)
+        if have and have.viaKey == viaKey and have.seen >= g.seen then return end
+        if d and d.withdrawn and d.withdrawn.viaKey == viaKey and d.withdrawn.seen >= g.seen then return end
+        notePassed(mine, key, g.seen, g.via)
+    end
+    for key, g in pairs(prev.withdrawn or {}) do firstHand(key, g) end
+    for key, g in pairs(prev.passed or {}) do passedOn(key, g) end
+    for key, r in pairs(prev.rows or {}) do
+        local mark = r.withdrawn
+        if type(mark) == "table" then
+            if mark.via then passedOn(key, mark) else firstHand(key, mark) end
+        end
+    end
+end
+
+-- A first-hand row's 2.4.x withdrawal mark can be much newer than the row:
+-- when the row goes (expired, pushed out, dropped), the mark is kept in the
+-- character's hide lists while it is still in force.
+local function keepMark(entry, key, row, stamp)
+    local mark = type(row) == "table" and row.withdrawn
+    if not entry or type(mark) ~= "table" or not goodTime(mark.seen) or stamp - mark.seen >= EXPIRY then return end
+    if type(mark.via) == "string" then notePassed(entry, key, mark.seen, mark.via) else noteHide(entry.hide, key, mark.seen) end
+end
+
+local function repairRow(key, e, relayed)
+    if type(e) ~= "table" or not goodTime(e.seen) or not ownedBy(key, e.name) then return false end
+    if not whole(e.level) or type(e.week) ~= "string" then return false end
+    for _, field in ipairs(TOTALS) do
+        if not whole(e[field]) then return false end
+    end
+    if relayed then
+        if not goodVia(e) then return false end
+    elseif e.via ~= nil or e.viaKey ~= nil then
+        return false
+    end
+    if type(e.version) ~= "string" then e.version = "?" end
+    if e.reset ~= nil and type(e.reset) ~= "boolean" then e.reset = true end
+    if e.high == nil and not relayed then e.high = {} end
+    if e.high ~= nil then
+        local good = type(e.high) == "table"
+        for _, field in ipairs(TOTALS) do
+            if good and e.high[field] ~= nil and not finite(e.high[field]) then good = false end
+        end
+        if not good then e.high = {} end
+        -- Missing marks: the row's own totals are the highest still known.
+        for _, field in ipairs(TOTALS) do
+            if e.high[field] == nil then e.high[field] = e[field] end
+        end
+    end
+    if e.rises ~= nil then
+        local good = type(e.rises) == "table"
+        for _, rise in ipairs(good and e.rises or {}) do
+            if type(rise) ~= "table" or not finite(rise.start) or not finite(rise.tips) then good = false end
+        end
+        if not good then e.rises = {} end
+    end
+    if e.withdrawn ~= nil then
+        local mark = e.withdrawn
+        if type(mark) ~= "table" or not goodTime(mark.seen) or (mark.via ~= nil and not goodVia(mark)) then
+            e.withdrawn = { seen = now() } -- a broken mark keeps the row hidden
+        end
+    end
+    return true
+end
+
+local function goodMarker(key, g, passed)
+    if type(g) ~= "table" or not goodTime(g.seen) or not ownedBy(key, g.name) then return false end
+    if passed then return goodVia(g) and true or false end
+    return g.via == nil and g.viaKey == nil
+end
+
+-- rows, relayed, withdrawn, passed and relayFloor of a cache or a saved copy.
+-- What can't be trusted goes; a dropped withdrawal or first-hand row keeps
+-- its mage hidden through entry.hide.
+local function repairLists(c, entry)
+    for _, name in ipairs({ "rows", "relayed", "withdrawn", "passed" }) do
+        if type(c[name]) ~= "table" then c[name] = {} end
+    end
+    -- Noted once every list is checked, so nothing reads an unchecked entry.
+    local lostList = {}
+    local function lost(key, g) lostList[#lostList + 1] = { key, g } end
+    for key, e in pairs(c.rows) do
+        if not repairRow(key, e, false) then c.rows[key] = nil; lost(key, e) end
+    end
+    for key, e in pairs(c.relayed) do
+        if not repairRow(key, e, true) then c.relayed[key] = nil end
+    end
+    for key, g in pairs(c.withdrawn) do
+        if not goodMarker(key, g, false) then c.withdrawn[key] = nil; lost(key, g) end
+    end
+    for key, g in pairs(c.passed) do
+        if not goodMarker(key, g, true) then c.passed[key] = nil; lost(key, g) end
+    end
+    if c.relayFloor ~= nil and not finite(c.relayFloor) then c.relayFloor = now() end
+    for _, item in ipairs(lostList) do
+        local key, g = item[1], item[2]
+        local seen = type(g) == "table" and goodTime(g.seen) and g.seen or now()
+        noteHide(entry and entry.hide, key, seen)
+        keepMark(entry, key, g, now())
+    end
+end
+
+-- A board that isn't a table is rebuilt opted out; bad values never turn
+-- sharing on (the 2.1.1 switch-on needs sharingDefaulted unset).
+local function repairBoard()
+    if ns.char.board ~= nil and type(ns.char.board) ~= "table" then
+        ns.char.board = { sharing = false, sharingDefaulted = true, lifeCopper = 0, lifeTips = 0, buyers = 0,
+            seenBuyers = {}, openSeconds = 0 }
+    end
+    local b = ns.char.board
+    if not b then return end
+    -- Every version wrote sharing as true or false, so a missing one is unreadable too.
+    if type(b.sharing) ~= "boolean" then
+        -- An unreadable choice counts as off, and the 2.1.1 switch-on is spent.
+        b.sharing, b.sharingDefaulted = false, true
+    end
+    if b.sharingDefaulted ~= nil and b.sharingDefaulted ~= true then b.sharingDefaulted = true end
+    if b.noticeDue ~= nil and b.noticeDue ~= true then b.noticeDue = b.sharing and true or nil end
+    for _, field in ipairs({ "lifeCopper", "lifeTips", "buyers", "openSeconds", "weekCopper", "weekTips" }) do
+        if b[field] ~= nil and not (finite(b[field]) and b[field] >= 0) then b[field] = 0 end
+    end
+    for _, field in ipairs({ "lifeCopper", "lifeTips", "buyers", "openSeconds", "weekCopper", "weekTips" }) do
+        if b[field] == nil then b[field] = 0 end
+    end
+    if b.week ~= nil and type(b.week) ~= "string" then b.week = nil end
+    if type(b.seenBuyers) ~= "table" then b.seenBuyers = {} end
+end
+
+-- Publishing state: bad times become ones that keep a withdrawal going.
+local function repairPublishing(c)
+    for _, field in ipairs({ "channelRowUntil", "recallUntil" }) do
+        if c[field] ~= nil and not finite(c[field]) then c[field] = now() + EXPIRY end
+    end
+    if c.recallNext ~= nil and type(c.recallNext) ~= "table" then c.recallNext = nil end
+    for label, at in pairs(c.recallNext or {}) do
+        if not finite(at) then c.recallNext[label] = nil end
+    end
+    if c.recipients ~= nil and type(c.recipients) ~= "table" then c.recipients = nil end
+    if c.recipients then
+        local kept = {}
+        for _, r in pairs(c.recipients) do
+            local key = type(r) == "table" and type(r.name) == "string" and T.Key(r.name)
+            if key then kept[key] = { name = r.name, expires = finite(r.expires) and r.expires or now() + EXPIRY } end
+        end
+        c.recipients = kept
+    end
+    local intent = c.withdrawal
+    if intent ~= nil then
+        local good = type(intent) == "table" and finite(intent.expires) and type(intent.sent) == "table"
+            and (intent.started == nil or finite(intent.started))
+            and (intent.attempted == nil or type(intent.attempted) == "table")
+            and (intent.peers == nil or type(intent.peers) == "table")
+        if not good then
+            -- Replaced, not dropped, so a pending withdrawal still goes out.
+            c.withdrawal = { expires = now() + EXPIRY, sent = {}, started = now() }
+        else
+            for key, at in pairs(intent.attempted or {}) do
+                if not finite(at) then intent.attempted[key] = nil end
+            end
+            if intent.peers then
+                local peers = {}
+                for _, peer in ipairs(intent.peers) do
+                    if type(peer) == "string" and T.Key(peer) then peers[#peers + 1] = peer end
+                end
+                intent.peers = peers
+            end
+        end
+    end
+end
+
+local function goodOwn(key, o)
+    if type(o) ~= "table" or not goodTime(o.seen) then return false end
+    if o.optedOut == true then return true end
+    if not ownedBy(key, o.name) or not whole(o.level) or type(o.week) ~= "string" or type(o.version) ~= "string" then
+        return false
+    end
+    for _, field in ipairs(TOTALS) do
+        if not whole(o[field]) then return false end
+    end
+    return true
+end
+
+local function pruneCopy(c, stamp, entry)
+    for _, name in ipairs({ "rows", "relayed", "withdrawn", "passed" }) do
+        for key, e in pairs(c[name]) do
+            if stamp - e.seen >= EXPIRY then
+                if name == "rows" then keepMark(entry, key, e, stamp) end
+                c[name][key] = nil
+            end
+        end
+    end
+end
+
+local function repairHides(e, stamp)
+    for key, h in pairs(e.hide) do
+        if type(key) ~= "string" then e.hide[key] = nil
+        elseif type(h) ~= "table" then e.hide[key] = { seen = stamp } -- keeps hiding
+        else
+            if not goodTime(h.seen) then h.seen = stamp end
+            h.via, h.viaKey = nil, nil -- first-hand: no relayer to lift it
+            if stamp - h.seen >= EXPIRY then e.hide[key] = nil end
+        end
+    end
+    for key, list in pairs(e.hidePassed) do
+        if type(key) ~= "string" then
+            e.hidePassed[key] = nil
+        elseif type(list) ~= "table" then
+            e.hidePassed[key] = nil
+            noteHide(e.hide, key, stamp)
+        else
+            for viaKey, h in pairs(list) do
+                if type(h) ~= "table" then
+                    list[viaKey] = nil
+                    noteHide(e.hide, key, stamp)
+                else
+                    if not goodTime(h.seen) then h.seen = stamp end
+                    if type(h.via) ~= "string" then
+                        -- No relayer to lift it: it keeps hiding as a plain hide.
+                        list[viaKey] = nil
+                        noteHide(e.hide, key, h.seen)
+                    elseif stamp - h.seen >= EXPIRY then
+                        list[viaKey] = nil
+                    end
+                end
+            end
+            if not next(list) then e.hidePassed[key] = nil end
+        end
+    end
+    if e.passedFloor ~= nil and not finite(e.passedFloor) then e.passedFloor = stamp end
+end
+
+-- The other characters' saved copies, read once: their withdrawal evidence,
+-- their first-hand rows (yardsticks), and the rows a current copy may show.
+local function buildIndex()
+    index = { evidence = {}, yard = {}, cands = {}, own = {}, account = {} }
+    if not entries then return end
+    local function evidence(key, seen, via)
+        local list = index.evidence[key] or {}
+        index.evidence[key] = list
+        list[#list + 1] = { seen = seen, via = via }
+    end
+    for key, e in pairs(entries) do
+        index.account[key] = true
+        if e ~= mine then
+            for k, h in pairs(e.hide) do evidence(k, h.seen) end
+            for k, list in pairs(e.hidePassed) do
+                for _, h in pairs(list) do evidence(k, h.seen, h.via) end
+            end
+            local current = e.epoch == sbRoot.epoch
+            local c = e.copy
+            if c then
+                for k, g in pairs(c.withdrawn) do evidence(k, g.seen) end
+                for k, g in pairs(c.passed) do evidence(k, g.seen, g.via) end
+                for k, r in pairs(c.rows) do
+                    if r.withdrawn then evidence(k, r.withdrawn.seen, r.withdrawn.via) end
+                    index.yard[k] = index.yard[k] or {}
+                    table.insert(index.yard[k], r)
+                end
+                if current then
+                    for _, from in ipairs({ c.rows, c.relayed }) do
+                        for k, r in pairs(from) do
+                            index.cands[k] = index.cands[k] or {}
+                            table.insert(index.cands[k], { row = r, relay = from == c.relayed, owner = key,
+                                ownerName = e.name, floor = c.relayFloor })
+                        end
+                    end
+                end
+            end
+            if current and e.own and not e.own.optedOut then index.own[key] = e.own end
+        end
+    end
+end
+
+-- This scope's directory entry for every character on the account. Off
+-- where the realm has neither a name nor an ID (scopes could mix).
+local function setupShared(scope, scopeRealm)
+    sbRoot, entries, mine, index = nil, nil, nil, nil
+    myKey = T.Key(T.UnitIdentity("player"))
+    if scopeRealm == "" or not myKey then return end
+    if type(ns.db.sharedBoards) ~= "table" then ns.db.sharedBoards = { epoch = 1 } end
+    sbRoot = ns.db.sharedBoards
+    if not finite(sbRoot.epoch) then sbRoot.epoch = 1 end
+    local s = sbRoot[scope]
+    if type(s) ~= "table" then s = {}; sbRoot[scope] = s end
+    if type(s.chars) ~= "table" then s.chars = {} end
+    entries = s.chars
+    local stamp = now()
+    for key, e in pairs(entries) do
+        if type(key) ~= "string" or T.Key(key) ~= key or not localPeer(key) then
+            entries[key] = nil
+        else
+            -- A damaged entry under a valid key stays an account character:
+            -- stale and opted out.
+            if type(e) ~= "table" then
+                e = { own = { optedOut = true, seen = stamp } }
+                entries[key] = e
+            end
+            if type(e.name) ~= "string" or T.Key(e.name) ~= key then e.name = key end
+            if type(e.hide) ~= "table" then e.hide = {} end
+            if type(e.hidePassed) ~= "table" then e.hidePassed = {} end
+            if e.epoch ~= nil and not finite(e.epoch) then e.epoch = nil end
+            if e.copy ~= nil and type(e.copy) ~= "table" then e.copy = nil end
+            repairHides(e, stamp)
+            if e.copy then
+                repairLists(e.copy, e)
+                pruneCopy(e.copy, stamp, e)
+            end
+            if e.own ~= nil and not goodOwn(key, e.own) then e.own = { optedOut = true, seen = stamp } end
+        end
+    end
+    mine = entries[myKey] or { hide = {}, hidePassed = {} }
+    entries[myKey] = mine
+    mine.name = T.UnitIdentity("player")
+end
+
 local function initialize()
     local self = T.Key(T.UnitIdentity("player"))
     realm = realmOf(self)
     local faction = UnitFactionGroup("player")
     if not ns.char or not realm or not faction then return end
+    repairBoard()
     if not ns.char.board then
         -- Sharing is on by default from 2.1.1; sharingDefaulted marks it done.
         board = { sharing = true, sharingDefaulted = true, lifeCopper = 0, lifeTips = 0, buyers = 0,
@@ -107,22 +509,28 @@ local function initialize()
     -- can still distinguish a transfer without inventing a whisper suffix.
     local scopeRealm = realm == "" and T.UnnamedRealmScope() or realm
     local scope = scopeRealm .. "/" .. faction
-    if not board.cache or board.cache.scope ~= scope then
+    if type(board.cache) ~= "table" or board.cache.scope ~= scope then
         board.cache = { scope = scope, rows = {} }
     end
     cache = board.cache
     -- 2.3.1: mages can no longer be hidden. Anyone hidden before comes back
     -- as soon as their rows arrive. The empty list stays for older versions.
     cache.hidden = {}
+    -- 2.5.0: every character on this realm and faction shows one board, read
+    -- from each one's own cache (docs/shared-board-design.md).
+    setupShared(scope, scopeRealm)
     -- relayed: rows passed on by others; withdrawn: who we heard turn sharing
     -- off, and when; passed: withdrawals passed on by others.
-    cache.relayed, cache.withdrawn, cache.passed = cache.relayed or {}, cache.withdrawn or {}, cache.passed or {}
+    repairLists(cache, mine)
+    repairPublishing(cache)
+    recoverMissing(now())
     -- A 2.1.0 save marks a channel row with channelRowUntil only: keep
     -- repeating its withdrawal until that row could have expired.
     if cache.channelRowUntil and cache.channelRowUntil > now() and not cache.recallUntil then
         cache.recallUntil = cache.channelRowUntil
     end
     rollWeek()
+    buildIndex()
 end
 
 -- Nothing is shared until a mage switched on by default has seen the notice.
@@ -140,10 +548,6 @@ local function rowForPlayer()
     return { level = UnitLevel("player"), week = board.week, weekCopper = board.weekCopper,
         weekTips = board.weekTips, lifeCopper = board.lifeCopper, lifeTips = board.lifeTips,
         buyers = board.buyers, version = ns.VERSION }
-end
-
-local function localPeer(name)
-    return realm and realmOf(T.Key(name)) == realm
 end
 
 -- Private viewers can remain online after the publisher reloads. Keep the
@@ -502,6 +906,7 @@ local function prune(stamp)
     local count, oldest = 0, nil
     for key, row in pairs(cache.rows) do
         if stamp - row.seen >= EXPIRY then
+            keepMark(mine, key, row, stamp)
             cache.rows[key] = nil
         else
             count = count + 1
@@ -557,6 +962,7 @@ T.On("R", function(row, sender)
         rises = kept
         if elapsed < 3600 and delta > 0 then rises[#rises + 1] = { start = old.seen, tips = delta } end
     elseif count >= MAX_PEERS then
+        keepMark(mine, oldest, cache.rows[oldest], stamp)
         cache.rows[oldest] = nil
     end
     local high = old and old.high or {}
@@ -573,6 +979,15 @@ T.On("R", function(row, sender)
     saved.name, saved.seen, saved.high = sender, stamp, high
     saved.rises, saved.reset = rises, reset
     cache.rows[key] = saved
+    -- 2.5.0: a withdrawal stamped after this row (a relayer's clock may run
+    -- up to a minute ahead) still holds; the same second ends it, as below.
+    if mine then
+        for _, g in ipairs({ cache.withdrawn[key] or false, cache.passed[key] or false, old and old.withdrawn or false }) do
+            if g and g.seen > stamp then
+                if g.via then notePassed(mine, key, g.seen, g.via) else noteHide(mine.hide, key, g.seen) end
+            end
+        end
+    end
     -- First-hand beats anything passed on, and sharing is back on.
     cache.relayed[key], cache.withdrawn[key], cache.passed[key] = nil, nil, nil
 end)
@@ -603,7 +1018,12 @@ end
 local function tombstone(key, name, seen, via)
     local list = via and cache.passed or cache.withdrawn
     local gone = list[key]
-    if covers(gone, seen) then return end
+    if covers(gone, seen) then
+        -- 2.5.0: another relayer's report still holds if the one kept is
+        -- later blocked.
+        if via and gone.via and gone.viaKey ~= T.Key(via) and mine then notePassed(mine, key, seen, via) end
+        return
+    end
     if not gone then
         local count, oldest = 0, nil
         for k, g in pairs(list) do
@@ -611,10 +1031,20 @@ local function tombstone(key, name, seen, via)
             if not oldest or g.seen < list[oldest].seen then oldest = k end
         end
         if count >= (via and MAX_RELAYED or MAX_PEERS) then
-            local evicted = list[oldest].seen
+            local pushed = list[oldest]
+            local evicted = pushed.seen
             if now() - evicted < RELAY_AGE then cache.relayFloor = math.max(cache.relayFloor or 0, evicted) end
+            -- 2.5.0: the mage stays hidden on every board (hide lists).
+            if mine then
+                if pushed.via then notePassed(mine, oldest, evicted, pushed.via) else noteHide(mine.hide, oldest, evicted) end
+            end
             list[oldest] = nil
         end
+    end
+    -- 2.5.0: another relayer's withdrawal it replaces still holds if this
+    -- one's relayer is later blocked.
+    if gone and via and gone.via and gone.viaKey ~= T.Key(via) and mine and now() - gone.seen < EXPIRY then
+        notePassed(mine, key, gone.seen, gone.via)
     end
     list[key] = { name = name, seen = seen, via = via, viaKey = via and T.Key(via) }
 end
@@ -625,6 +1055,42 @@ end
 local function withdrawnSince(key, row)
     return covers(cache.withdrawn[key], row.seen) or covers(cache.passed[key], row.seen)
         or covers(row.withdrawn, row.seen)
+end
+
+-- 2.5.0: withdrawal evidence from every character on the account (its live
+-- cache, its hide lists, and the other characters' saved copies).
+local function evidenceCovers(g, seen)
+    return g ~= nil and g.seen >= seen and not (g.via and ns.Shop.IsBlocked(g.via))
+end
+local function liveCovers(key, seen)
+    local d = cache.rows[key]
+    return covers(cache.withdrawn[key], seen) or covers(cache.passed[key], seen) or (d ~= nil and covers(d.withdrawn, seen))
+end
+local function sharedHidden(key, seen)
+    if liveCovers(key, seen) then return true end
+    if mine then
+        if evidenceCovers(mine.hide[key], seen) then return true end
+        for _, h in pairs(mine.hidePassed[key] or {}) do
+            if evidenceCovers(h, seen) then return true end
+        end
+    end
+    for _, g in ipairs(index and index.evidence[key] or {}) do
+        if evidenceCovers(g, seen) then return true end
+    end
+    return false
+end
+-- One of this account's characters here: its own entry speaks for it.
+local function accountChar(key)
+    return key ~= nil and (key == myKey or (index ~= nil and index.account[key] == true))
+end
+-- The highest passedFloor of every character but owner: an overflowing
+-- character keeps its own rows hidden through their marks instead.
+local function passedFloor(owner)
+    local floor = 0
+    for key, e in pairs(entries or {}) do
+        if key ~= owner and finite(e.passedFloor) and e.passedFloor > floor then floor = e.passedFloor end
+    end
+    return floor
 end
 
 T.On("W", function(_, sender)
@@ -650,7 +1116,7 @@ local function relayGate(data, sender)
     if relayCounts[via] > RELAY_BUNDLE + 2 then return nil, "rate" end
     local key = T.Key(data.subject)
     if not key or not localPeer(data.subject) or key == via or key == T.Key(T.UnitIdentity("player"))
-        or ns.Shop.IsBlocked(data.subject) then return nil, "subject" end
+        or accountChar(key) or ns.Shop.IsBlocked(data.subject) then return nil, "subject" end
     local stamp = now()
     if data.seen > stamp + 60 then return nil, "age" end
     return key, nil, via, stamp
@@ -670,7 +1136,7 @@ T.On("V", function(row, sender)
     if row.week ~= weekAt(seen) or not plausible(row, seen) then return rejectRelay("totals") end
     local direct = cache.rows[key]
     if seen <= (cache.relayFloor or 0) or covers(cache.withdrawn[key], seen) or covers(cache.passed[key], seen)
-        or (direct and covers(direct.withdrawn, seen)) then
+        or (direct and covers(direct.withdrawn, seen)) or sharedHidden(key, seen) or seen <= passedFloor(myKey) then
         return rejectRelay("withdrawn")
     end
     if direct then
@@ -714,6 +1180,8 @@ T.On("Z", function(data, sender)
     if direct and direct.seen > data.seen then return rejectRelay("older") end
     if held and held.seen <= data.seen then cache.relayed[key] = nil end
     if direct and not covers(direct.withdrawn, data.seen) then
+        local was = direct.withdrawn
+        if was and was.via and was.viaKey ~= via and mine then notePassed(mine, key, was.seen, was.via) end
         direct.withdrawn = { seen = data.seen, via = sender, viaKey = via }
     end
     tombstone(key, T.Identity(data.subject), data.seen, sender)
@@ -744,7 +1212,7 @@ local function relay(asker, token)
         if not cache.withdrawn[k] then forwarded[k] = nil end
     end
     for k, gone in pairs(cache.withdrawn) do
-        if k ~= key and stamp - gone.seen < EXPIRY then tombs[#tombs + 1] = { key = k, gone = gone } end
+        if k ~= key and stamp - gone.seen < EXPIRY and not accountChar(k) then tombs[#tombs + 1] = { key = k, gone = gone } end
     end
     -- The withdrawals passed on longest ago (or never) first, newest among those.
     table.sort(tombs, function(a, b)
@@ -755,7 +1223,8 @@ local function relay(asker, token)
     end)
     for k, row in pairs(cache.rows) do
         if k ~= key and stamp - row.seen < RELAY_AGE and not row.reset and not ns.Shop.IsBlocked(row.name)
-            and not withdrawnSince(k, row) then
+            and not withdrawnSince(k, row) and not accountChar(k) and not sharedHidden(k, row.seen)
+            and row.seen > passedFloor(myKey) then
             rows[#rows + 1] = { key = k, row = row }
         end
     end
@@ -777,7 +1246,8 @@ local function relay(asker, token)
         outgoing[#outgoing + 1] = { "V", { subject = r.name, seen = r.seen, level = r.level, week = r.week,
             weekCopper = r.weekCopper, weekTips = r.weekTips, lifeCopper = r.lifeCopper, lifeTips = r.lifeTips,
             buyers = r.buyers, version = r.version },
-            function() return cache.rows[item.key] == r and not withdrawnSince(item.key, r) end }
+            function() return cache.rows[item.key] == r and not withdrawnSince(item.key, r) and not sharedHidden(item.key, r.seen)
+                and r.seen > passedFloor(myKey) and not ns.Shop.IsBlocked(r.name) end }
     end
     if #outgoing == 0 then return end
     relayedTo[key], relayBundles[#relayBundles + 1] = tick + 1800, tick
@@ -831,6 +1301,41 @@ function Board.Request()
     distribute("B", {}, function() return GetTime() < expires and T.Available() end)
 end
 
+local function copyOf(v)
+    if type(v) ~= "table" then return v end
+    local t = {}
+    for k, x in pairs(v) do t[k] = copyOf(x) end
+    return t
+end
+
+-- At logout (also /reload, the only time the account save is written): this
+-- character's copy, own row and epoch for its alts' boards. A withdrawal the
+-- last copy held that has since gone from the cache without expiring (older
+-- versions drop markers past their list size) goes into the hide lists first.
+function Board.SaveShared()
+    if not mine or not cache then return end
+    local stamp = now()
+    recoverMissing(stamp)
+    mine.copy = { rows = copyOf(cache.rows), relayed = copyOf(cache.relayed), withdrawn = copyOf(cache.withdrawn),
+        passed = copyOf(cache.passed), relayFloor = cache.relayFloor }
+    if Board.Sharing() then
+        local row = rowForPlayer()
+        row.name, row.seen = T.UnitIdentity("player"), stamp
+        mine.own = row
+    else
+        mine.own = { optedOut = true, seen = stamp }
+    end
+    mine.epoch = sbRoot.epoch
+    -- A character that changed faction (same name and realm) has an entry in
+    -- its old scope too: it isn't sharing there any more.
+    for name, other in pairs(sbRoot) do
+        if name ~= "epoch" and type(other) == "table" and other.chars ~= entries and type(other.chars) == "table"
+            and type(other.chars[myKey]) == "table" then
+            other.chars[myKey].own = { optedOut = true, seen = stamp }
+        end
+    end
+end
+
 local login = CreateFrame("Frame")
 login:RegisterEvent("PLAYER_LOGIN")
 login:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -839,6 +1344,7 @@ login:SetScript("OnEvent", function(_, event)
     if event == "PLAYER_LOGOUT" then
         -- A successful send's deferred callback can still be waiting at logout.
         for handle in pairs(pending) do rememberRecipient(handle) end
+        Board.SaveShared()
         return
     end
     if cache then return end
@@ -898,30 +1404,91 @@ function Board.ChannelReady()
 end
 
 
+local SHOWN = { "lifeTips", "lifeCopper", "buyers", "weekTips", "weekCopper" }
+
+-- Below a yardstick's highest totals (weekly ones only within its week).
+local function below(row, yard)
+    local high = yard.high or yard
+    for _, field in ipairs(SHOWN) do
+        local weekly = field == "weekTips" or field == "weekCopper"
+        if (not weekly or yard.week == row.week) and row[field] < (high[field] or yard[field]) then return true end
+    end
+    return false
+end
+
+-- The board every character on the account shows (2.5.0): for each mage, the
+-- newest row heard by any of them that no withdrawal hides and that passes
+-- the growth and backwards checks against every first-hand row before it.
 function Board.Rows(field, ascending, period)
     local list = {}
     if not cache then return list end
     local stamp = now()
     local week = weekAt(stamp)
     prune(stamp)
-    -- A row passed on is newer than the one heard first-hand (or there's none),
-    -- unless we've since blocked whoever passed it on.
-    local function passedOn(key)
-        local saved = cache.relayed[key]
-        return saved and not ns.Shop.IsBlocked(saved.via) and saved or nil
+    local cands = {}
+    local function add(key, c) cands[key] = cands[key] or {}; table.insert(cands[key], c) end
+    for key, r in pairs(cache.rows) do
+        if not withdrawnSince(key, r) then add(key, { row = r, owner = myKey, live = true }) end
     end
-    for _, from in ipairs({ cache.rows, cache.relayed }) do
-        for key, saved in pairs(from) do
-            local show
-            if from == cache.relayed then show = passedOn(key) ~= nil
-            else show = not passedOn(key) and not withdrawnSince(key, saved) end
-            if show and not ns.Shop.IsBlocked(saved.name) then
-                local row = { name = saved.name, seen = saved.seen, level = saved.level, version = saved.version,
-                    reset = saved.reset, lifeCopper = saved.lifeCopper, lifeTips = saved.lifeTips, buyers = saved.buyers,
-                    weekCopper = saved.week == week and saved.weekCopper or 0, weekTips = saved.week == week and saved.weekTips or 0,
-                    via = saved.via }
-                list[#list + 1] = row
+    for key, r in pairs(cache.relayed) do add(key, { row = r, relay = true, floor = cache.relayFloor, owner = myKey, live = true }) end
+    for key, others in pairs(index and index.cands or {}) do
+        for _, c in ipairs(others) do add(key, c) end
+    end
+    for key, options in pairs(cands) do
+        if not accountChar(key) then
+            local kept = {}
+            for _, c in ipairs(options) do
+                local r = c.row
+                if stamp - r.seen < EXPIRY and r.week == weekAt(r.seen) and plausible(r, r.seen)
+                    and not ns.Shop.IsBlocked(r.name) and not (c.relay and ns.Shop.IsBlocked(r.via))
+                    and not sharedHidden(key, r.seen)
+                    and not (c.relay and r.seen <= (c.floor or 0))
+                    and r.seen > passedFloor(c.owner) then
+                    kept[#kept + 1] = c
+                end
             end
+            table.sort(kept, function(a, b)
+                if a.row.seen ~= b.row.seen then return a.row.seen > b.row.seen end
+                if (a.relay == true) ~= (b.relay == true) then return not a.relay end
+                return (a.owner or "") < (b.owner or "")
+            end)
+            local yards = {}
+            if cache.rows[key] then yards[1] = cache.rows[key] end
+            for _, y in ipairs(index and index.yard[key] or {}) do
+                if stamp - y.seen < EXPIRY then yards[#yards + 1] = y end
+            end
+            for _, c in ipairs(kept) do
+                local r, pass = c.row, true
+                local reset = r.reset == true
+                for _, y in ipairs(yards) do
+                    if y ~= r then
+                        if c.relay and y.seen >= r.seen then pass = false
+                        elseif y.seen < r.seen then
+                            if not growth(y, r, r.seen) then pass = false
+                            elseif below(r, y) then
+                                if c.relay then pass = false else reset = true end
+                            end
+                        end
+                    end
+                    if not pass then break end
+                end
+                if pass then
+                    list[#list + 1] = { name = r.name, seen = r.seen, level = r.level, version = r.version,
+                        reset = reset or nil, lifeCopper = r.lifeCopper, lifeTips = r.lifeTips, buyers = r.buyers,
+                        weekCopper = r.week == week and r.weekCopper or 0, weekTips = r.week == week and r.weekTips or 0,
+                        via = r.via, heardBy = c.ownerName }
+                    break
+                end
+            end
+        end
+    end
+    -- The account's other characters, as they last saved themselves.
+    for key, o in pairs(index and index.own or {}) do
+        if key ~= myKey and stamp - o.seen < EXPIRY and not ns.Shop.IsBlocked(o.name) then
+            list[#list + 1] = { name = o.name, seen = o.seen, level = o.level, version = o.version,
+                lifeCopper = o.lifeCopper, lifeTips = o.lifeTips, buyers = o.buyers,
+                weekCopper = o.week == week and o.weekCopper or 0, weekTips = o.week == week and o.weekTips or 0,
+                alt = true }
         end
     end
     if Board.Sharing() then

@@ -2,13 +2,21 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.4.5"
+ns.VERSION = "2.5.0"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.5.0",
+        { mage = {
+            text = "Your characters on the same realm and faction now share one leaderboard. Every mage any of them has met shows on all of them, so your alts see what your mage heard. Each character joins it after you've played it once on 2.5.0. Mages who turn sharing off, players you block, and the other faction stay hidden as before. Your own row shows on your alts only while that character shares its numbers. Nothing new is sent to other players.",
+            button = "Sharing settings", open = function() ns.Options.Toggle("stats") end,
+          },
+          customer = "Your characters on the same realm and faction now share one leaderboard. Every mage any of them has met shows on all of them. Each character joins it after you've played it once on 2.5.0. Mages who turn sharing off, players you block, and the other faction stay hidden as before." },
+    },
     {
         version = "2.4.5",
         { mage = "With \"Invite food and water buyers\" on, someone who orders food or water and says they're in another city (\"WTB water in UC\") is no longer invited. They get an order row instead, so you can go to them." },
@@ -452,8 +460,35 @@ local function mergeDefaults(target, defaults)
     end
 end
 
+-- Older versions (1.1.0 on) set blockedPlayers to "" at every login; 2.5.0
+-- leaves false. Finding "" (or no save) means an older version ran since the
+-- last 2.5.x login, so every character's copy on the shared leaderboard is
+-- out of date until that character plays on 2.5.x again (docs/shared-board-design.md).
+local function bumpSharedEpoch(older)
+    local sb = ns.db.sharedBoards
+    if type(sb) ~= "table" then
+        sb = {}
+        ns.db.sharedBoards = sb
+    end
+    local epoch = sb.epoch
+    if type(epoch) ~= "number" or epoch ~= epoch or epoch < 0 or epoch > 2 ^ 50 then
+        -- A bad epoch: newer than every copy's, so all turn stale and none is lost.
+        local top = 0
+        for _, scope in pairs(sb) do
+            for _, e in pairs(type(scope) == "table" and type(scope.chars) == "table" and scope.chars or {}) do
+                local n = type(e) == "table" and e.epoch
+                if type(n) == "number" and n == n and n > top and n <= 2 ^ 50 then top = n end
+            end
+        end
+        sb.epoch = math.floor(top) + 1
+    elseif older then
+        sb.epoch = math.floor(epoch) + 1
+    end
+end
+
 function ns.InitDB()
     local fresh = type(WootyPortalsDB) ~= "table"
+    local older = fresh or WootyPortalsDB.blockedPlayers ~= false
     if fresh then
         WootyPortalsDB = {}
     end
@@ -494,7 +529,9 @@ function ns.InitDB()
             end
         end
     end
-    ns.db.blockedPlayers = ""
+    -- false, not "": older versions write "", which is how 2.5.0 knows they ran
+    ns.db.blockedPlayers = false
+    bumpSharedEpoch(older)
     if not mage then return end -- a customer does not migrate seller settings or prune the sales history
     -- the thank-you now names the tipper; move over anyone still on the old wording
     if ns.db.messages.tip == "Wooty woot! Thanks for the tip, you're a legend. Come ride again anytime!" then

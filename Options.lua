@@ -1126,7 +1126,9 @@ local function buildBoard(page, closeBoard)
             local mage = row.mage
             if not mage then return end
             tip:AddLine(mage.name .. (mage.self and " (you)" or ""))
-            tip:AddLine("Level " .. mage.level .. " · Wooty " .. mage.version)
+            tip:AddLine("Level " .. tostring(mage.level or "?") .. " · Wooty " .. tostring(mage.version or "?"))
+            if mage.alt then tip:AddLine("One of your characters", 0.6, 0.8, 1) end
+            if mage.heardBy then tip:AddLine("Heard on " .. tostring(mage.heardBy):match("^[^%-]+"), 0.6, 0.8, 1) end
             tip:AddLine("This week: " .. gold(mage.weekCopper) .. " · " .. mage.weekTips .. " paid portals")
             tip:AddLine("All time: " .. gold(mage.lifeCopper) .. " · " .. mage.lifeTips .. " paid portals")
             tip:AddLine("Distinct buyers: " .. mage.buyers)
@@ -1249,7 +1251,7 @@ local function buildBoard(page, closeBoard)
         nextPage:SetShown(last > 1)
         prev:SetEnabled(number > 1)
         nextPage:SetEnabled(number < last)
-        local message = ("%d %s sharing · page %d/%d\nMages you've met. Only Wooty users who turned sharing on. Numbers are self-reported."):format(
+        local message = ("%d %s sharing · page %d/%d\nMages your characters have met. Only Wooty users who turned sharing on. Numbers are self-reported."):format(
             #rows, #rows == 1 and "mage" or "mages", number, last)
         -- WootyNet was refused a slot at the channel limit and no other data
         -- channel is usable. Never during chat lockdown: channel APIs are off limits.
