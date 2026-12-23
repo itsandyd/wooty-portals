@@ -1415,6 +1415,85 @@ local function buildStats(page)
     })
 end
 
+-- Buyers and On call mages by city (2.6.0, Cities.lua). It only shows counts,
+-- and opening it sends nothing.
+local function buildCities(page)
+    page.headingFont = UI.CustomerFont("GameFontNormal")
+    page.smallFont = UI.CustomerFont("GameFontHighlightSmall")
+    heading(page, "Where to set up")
+    local columns = { .4, .3, .3 }
+    local function row(color)
+        local frame = CreateFrame("Frame", nil, page.frame)
+        local labels, offset = {}, 0
+        for i, share in ipairs(columns) do
+            local span = math.floor((page.width - 8) * share)
+            local label = text(frame, page.smallFont, unpack(color or { 1, 1, 1 }))
+            label:SetPoint("TOPLEFT", offset, -3)
+            label:SetWidth(span - 6)
+            label:SetWordWrap(true)
+            labels[i], offset = label, offset + span
+        end
+        frame.measure = function()
+            local height = 12
+            for _, label in ipairs(labels) do height = math.max(height, label:GetStringHeight()) end
+            return height + 6
+        end
+        place(page, frame, 1, 18)
+        newLine(page, 2)
+        return labels
+    end
+    local function set(labels, ...)
+        local changed = false
+        for i, value in ipairs({ ... }) do
+            if labels[i]:GetText() ~= value then
+                labels[i]:SetText(value)
+                changed = true
+            end
+        end
+        return changed
+    end
+    local function seen(count) return count > 0 and tostring(count) or "none seen" end
+
+    set(row(C.accent), "City", "On call mages", "Buyers, last hour")
+    local function listed()
+        local keys = {}
+        for i, city in ipairs(ns.myPortals or {}) do keys[i] = city.key end
+        return table.concat(keys, ",")
+    end
+    local built, rows = listed(), {}
+    page.stale = function() return listed() ~= built end -- a new portal can add a city
+    for _, city in ipairs(ns.myPortals or {}) do rows[city.key] = row() end
+    local unknown = row(C.dim)
+    newLine(page, 8)
+    note(page, "Buyers: people Wooty heard ask for a portal in the last hour, counted once each. It listens to /say, /yell and the channels you've joined, except LocalDefense, even ones hidden from your chat window. Whispers, party, raid and guild chat, pickup requests and players you've blocked don't count. If they say they're in a city on this list, they count there. Otherwise people in General, /say and /yell count for the city you're in, if any, and people in other channels who name another place are left out.", true)
+    local listened = { (note(page, "", true)) }
+    local mages = { (note(page, "", true)) }
+    finish(page)
+
+    local function refresh()
+        local report = ns.Cities.Report()
+        local changed = set(unknown, "Didn't say where", "", seen(report.unknown))
+        for _, city in ipairs(report.cities) do
+            local count = seen(city.mages)
+            if report.noMages then count = "not available"
+            elseif city.you then count = city.mages > 0 and city.mages .. " (and you)" or "just you" end
+            if rows[city.key] then changed = set(rows[city.key], city.key, count, seen(city.buyers)) or changed end
+        end
+        changed = set(listened, "Listened for " .. report.minutes .. " of the last 60 minutes. Only time you were in Trade counts.") or changed
+        changed = set(mages, report.noMages and "On call mages can't be shown: " .. report.noMages
+            or "On call mages: Wooty mages there whose On call offer you got in the last 90 seconds. Some may have just left, and mages with an ordinary open shop aren't counted. You're added while you're On call and ready, even if your offer hasn't gone out yet.") or changed
+        if changed then reflow(page) end
+    end
+    onRefresh(page, refresh)
+    local elapsed = 0
+    page.frame:SetScript("OnUpdate", function(_, dt)
+        elapsed = elapsed + dt
+        if elapsed < 5 then return end
+        elapsed = 0
+        if page.stale() then Options.Select("cities", true) else refresh() end
+    end)
+end
+
 local function buildActivity(page)
     textPage(page, function()
         local activity = ns.db.stats.activity
@@ -1816,7 +1895,7 @@ local function buildGeneral(page)
 
     heading(page, "Commands")
     note(page,
-        "|cff69ccf0/wooty|r  settings\n|cff69ccf0/wooty open|r, |cff69ccf0/wooty close|r  open or close the shop\n|cff69ccf0/wooty show|r, |cff69ccf0/wooty hide|r, |cff69ccf0/wooty reset|r  the bar\n|cff69ccf0/wooty minimap|r  show or hide the minimap button\n|cff69ccf0/wooty stats|r  earnings report\n|cff69ccf0/wooty board|r  mage leaderboard\n|cff69ccf0/wooty tour|r  the step-by-step tour of the settings\n|cff69ccf0/wooty new|r  what's new in this version\n|cff69ccf0/wooty channel on|r, |cff69ccf0/wooty channel off|r  the community channel\n|cff69ccf0/wooty net on|r, |cff69ccf0/wooty net off|r  background sharing with other Wooty players (hidden channel)\n|cff69ccf0/wooty share on|r, |cff69ccf0/wooty share off|r  your numbers on the mage leaderboard\n|cff69ccf0/wooty block <name>, reason|r, |cff69ccf0/wooty unblock <name>|r  the block list (|cff69ccf0/wooty block|r alone lists it)\n|cff69ccf0/wooty test <message>|r  check whether a chat line would get an invite (your own words and ignored words: Settings > Targeting)\n|cff69ccf0/wp|r  a shortcut for /wooty; works unless another add-on also uses /wp")
+        "|cff69ccf0/wooty|r  settings\n|cff69ccf0/wooty open|r, |cff69ccf0/wooty close|r  open or close the shop\n|cff69ccf0/wooty show|r, |cff69ccf0/wooty hide|r, |cff69ccf0/wooty reset|r  the bar\n|cff69ccf0/wooty minimap|r  show or hide the minimap button\n|cff69ccf0/wooty stats|r  earnings report\n|cff69ccf0/wooty cities|r  buyers and On call mages in each city\n|cff69ccf0/wooty board|r  mage leaderboard\n|cff69ccf0/wooty tour|r  the step-by-step tour of the settings\n|cff69ccf0/wooty new|r  what's new in this version\n|cff69ccf0/wooty channel on|r, |cff69ccf0/wooty channel off|r  the community channel\n|cff69ccf0/wooty net on|r, |cff69ccf0/wooty net off|r  background sharing with other Wooty players (hidden channel)\n|cff69ccf0/wooty share on|r, |cff69ccf0/wooty share off|r  your numbers on the mage leaderboard\n|cff69ccf0/wooty block <name>, reason|r, |cff69ccf0/wooty unblock <name>|r  the block list (|cff69ccf0/wooty block|r alone lists it)\n|cff69ccf0/wooty test <message>|r  check whether a chat line would get an invite (your own words and ignored words: Settings > Targeting)\n|cff69ccf0/wp|r  a shortcut for /wooty; works unless another add-on also uses /wp")
     finish(page)
 end
 
@@ -1828,6 +1907,7 @@ local TABS = {
     { "targeting", "Targeting", buildTargeting },
     { "messages", "Messages", buildMessages, true }, -- rebuilt each time: lists the channels you are in
     { "goods", "Food & Water", buildGoods, true }, -- rebuilt each time: depends on the bags
+    { "cities", "Cities", buildCities },
     { "stats", "Stats", buildStats },
     { "board", "Leaderboard", buildBoard },
     { "activity", "Activity", buildActivity },

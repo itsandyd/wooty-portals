@@ -914,7 +914,7 @@ function C.Settings()
 end
 
 local mageCommands = {open=true, on=true, close=true, off=true, oncall=true, bar=true,
-    reset=true, stats=true, tip=true, count=true, runes=true, spot=true}
+    reset=true, stats=true, cities=true, tip=true, count=true, runes=true, spot=true}
 function C.Slash(command)
     if command == "" or command == "find" or command == "show" then C.Open()
     elseif command == "options" or command == "config" or command == "settings" then C.Settings()

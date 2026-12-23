@@ -2,13 +2,20 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.5.1"
+ns.VERSION = "2.6.0"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.6.0",
+        { mage = {
+            text = "New Cities tab, to help you pick where to set up. For each portal city it shows how many people Wooty heard ask for a portal in the last hour, and how many Wooty mages have a recent On call offer there. Mages with an ordinary open shop aren't counted. It counts while your shop is closed too, but only what's said in the channels you've joined (even hidden ones, but not LocalDefense) and in /say and /yell near you, so give it a while after you log in. Open it from Settings or type /wooty cities. The buyer counts stay on your computer and are gone when you log out or /reload. Nothing new is shared.",
+            button = "Open Cities", open = function() ns.Options.Toggle("cities") end,
+          } },
+    },
     {
         version = "2.5.1",
         { mage = {

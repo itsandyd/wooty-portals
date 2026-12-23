@@ -5546,6 +5546,8 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
         ns.Options.StartTour(true)
     elseif command == "stats" then
         ns.Options.Toggle("stats")
+    elseif command == "cities" then
+        ns.Options.Toggle("cities")
     elseif command == "tip" or command == "count" then
         local name, money, buyer, goodsOnly
         if command == "count" then
@@ -5654,6 +5656,7 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
         print("  /wooty show | hide | reset - the shop bar")
         print("  /wooty minimap - show or hide the minimap button")
         print("  /wooty stats - earnings report")
+        print("  /wooty cities - buyers and On call mages in each city")
         print("  /wooty new - what's new in this version")
         print("  /wooty tip <amount> [name] - log a tip by hand, e.g. /wooty tip 30s Thrall")
         print("  /wooty runes <number> - count that many earlier portals' runes against your tips")

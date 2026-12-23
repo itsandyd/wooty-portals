@@ -60,6 +60,19 @@ function D.Rows(destination)
     return rows
 end
 
+-- How many mages have a live offer from each town, for the Cities tab. Read only:
+-- it asks nobody, and changes nothing in the list.
+function D.TownCounts()
+    local counts, now = {}, GetTime()
+    if not T.Available() then return counts end
+    for _, row in pairs(offers) do
+        if now < row.expires and not row.busy and not ns.Shop.IsBlocked(row.name) then
+            counts[row.town] = (counts[row.town] or 0) + 1
+        end
+    end
+    return counts
+end
+
 T.On("O", function(fields, sender, route)
     if not T.Available() then return end
     local key, now = T.Key(sender), GetTime()
