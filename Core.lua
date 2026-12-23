@@ -2,13 +2,21 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.5.0"
+ns.VERSION = "2.5.1"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.5.1",
+        { mage = {
+            text = "Right-click Food or Water on the bar to yell the best you have for sale, full stacks first, with its level and your price if you set one. Tick what you sell and set prices in Settings > Food & Water. It goes to the same chat as your portal announcements (/yell unless you changed it), and you can edit the words in Settings > Messages. Left-click still opens the list of ranks.",
+            button = "Food & Water settings", open = function() ns.Options.Toggle("goods") end,
+          } },
+        { mage = "Fixed for games not in English, or when item names haven't loaded yet: Wooty could take your conjured water for food. It now tells them apart, so \"Invite food and water buyers\" invites the right people, and order replies, adverts and trades use the right item." },
+    },
     {
         version = "2.5.0",
         { mage = {
@@ -427,6 +435,8 @@ local DEFAULTS = {
         announce = "Portal to %destination% opening in %location%! Tips start at %price%. PST for an invite!",
         announceOpen = "Portal to %destination% is open in %location%! Tips start at %price%. PST for an invite!",
         announceLast = "Last call! Portal to %destination% in %location% closes in %seconds% seconds. PST now for an invite!",
+        -- "selling": other Wooty mages would read "Mage level 25 water in ORG!" in /say as an order
+        announceStock = "Mage selling %stock% in %location%! PST or trade me.",
     },
 
     spots = {}, -- [city or zone] = "on top of the bank": added to %location% while standing there
@@ -927,12 +937,12 @@ end
 
 -- Fills %destination%, %location%, %subzone%, %name%, %tip%, %stock% and %price%.
 -- values.short: the advert or a portal announcement, where the cities may be
--- short (ns.CityName)
+-- short (ns.CityName). values.location: said instead of where you are.
 function ns.Format(text, values)
     values = values or {}
     local fill = {
         destination = values.destination and ns.CityName(values.destination, values.short) or "your destination",
-        location = ns.Where(values.short),
+        location = values.location or ns.Where(values.short),
         subzone = (GetSubZoneText and GetSubZoneText()) or "",
         name = values.name or "",
         tip = values.tip or "",

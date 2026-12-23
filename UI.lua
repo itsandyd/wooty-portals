@@ -1020,12 +1020,33 @@ local function createSupplyButton(kind, title, x)
     button:SetSize(SUPPLY_W, SUPPLY_H)
     button:SetPoint("TOPLEFT", bar, "TOPLEFT", x, -(HEADER + PORTAL_H + 12))
     button.title = title
-    button:SetScript("OnClick", function()
-        toggleMenu(kind)
+    button:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    button:SetScript("OnClick", function(_, mouseButton)
+        if mouseButton ~= "RightButton" then
+            toggleMenu(kind)
+        else
+            ns.Shop.AnnounceSupply(kind)
+        end
     end)
     tooltip(button, function(tip)
         tip:SetText(title .. " in your bags", 1, 1, 1)
-        tip:AddLine("Click to see every rank and how many you have.", 0.8, 0.8, 0.8, true)
+        tip:AddLine("Left-click: see every rank and how many you have", 0.8, 0.8, 0.8, true)
+        tip:AddLine("Right-click: announce the " .. kind .. " you have for sale", 0.8, 0.8, 0.8, true)
+        local text, why = ns.Shop.SupplyNow(kind)
+        button.says = (text or "") .. "|" .. (why or "")
+        if text then tip:AddLine("\"" .. text .. "\"", 0.6, 0.6, 0.6, true) end
+        if why then tip:AddLine(why, 1, 0.5, 0.3, true) end
+    end)
+    -- while the cursor rests on it: a new area, On call, a ride or the demo changes what it says
+    local waited = 0
+    button:SetScript("OnUpdate", function(self, elapsed)
+        waited = waited + elapsed
+        if waited < 0.25 then return end
+        waited = 0
+        if GameTooltip.IsOwned and GameTooltip:IsOwned(self) then
+            local text, why = ns.Shop.SupplyNow(kind)
+            if (text or "") .. "|" .. (why or "") ~= self.says then retip(self) end
+        end
     end)
     return button
 end
@@ -1043,6 +1064,7 @@ function UI.RefreshSupply()
     for _, kind in ipairs({ "food", "water" }) do
         local _, total = supplyItems(kind)
         local button = supply[kind]
+        retip(button) -- the yell it shows follows your bags
         setLayoutText(button.text, button.title .. "  " .. (total > 0 and "|cff40ff40" or "|cff808080") .. total .. "|r")
     end
     -- white, orange under the warning level, red at none; "Runes free" when portals use none

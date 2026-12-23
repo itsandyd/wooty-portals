@@ -1126,6 +1126,11 @@ local function itemName(itemID, info)
 end
 
 local function itemKind(itemID, name)
+    for _, row in ipairs(Shop.RANKS) do -- a conjured rank: known by its ID, whatever the client's language
+        if row[1] == itemID then
+            return row[3]
+        end
+    end
     local getSpell = (C_Item and C_Item.GetItemSpell) or GetItemSpell
     local spell = getSpell and getSpell(itemID)
     if spell == "Drink" then
@@ -1237,8 +1242,15 @@ local function itemLevelNeeded(itemID)
     return type(level) == "number" and level > 0 and level or nil
 end
 
+-- "level 35 water (25s per 20)": the level, or the name when it isn't known, and the price if there is one.
+function Shop.StockPart(kind, name, level, price)
+    local text = level and level > 0 and ("level " .. level .. " " .. kind) or name
+    return price > 0 and text .. " (" .. ns.Money(price) .. " per 20)" or text
+end
+
 -- "level 45 food and level 35 water (25s per 20)": only the best food and the best water.
-function Shop.StockText(class)
+-- kind: just that one of the two.
+function Shop.StockText(class, kind)
     local list = {}
     for _, entry in ipairs(Shop.ScanGoods()) do
         if entry.sell and entry.count > 0 and (entry.kind == "food" or MANA_CLASSES[class or ""] or not class) then
@@ -1256,11 +1268,9 @@ function Shop.StockText(class)
     for _, entry in ipairs(list) do
         if not done[entry.kind] then -- sorted best first: only the top food and the top water
             done[entry.kind] = true
-            local text = entry.level and ("level " .. entry.level .. " " .. entry.kind) or entry.name
-            if entry.price > 0 then
-                text = text .. " (" .. ns.Money(entry.price) .. " per 20)"
+            if not kind or kind == entry.kind then
+                parts[#parts + 1] = Shop.StockPart(entry.kind, entry.name, entry.level, entry.price)
             end
-            parts[#parts + 1] = text
         end
     end
     if #parts == 0 then
@@ -3829,6 +3839,119 @@ function Shop.Announce(city, force)
     local sent = ns.SendChat(Shop.AnnounceText(city, force), ns.db.announceChannel == "SAY" and "SAY" or "YELL")
     if sent then lastAnnounce[city.key] = now end
     return sent
+end
+
+do -- a block: this file is near Lua's limit of 200 locals
+-- Chat's limit, ending on a whole word; nil when not even one fits.
+local function fitChat(text)
+    return #text <= 255 and text or text:sub(1, 256):match("^(.*%S)%s")
+end
+
+-- How many times words are in text, exactly as written.
+local function times(text, words)
+    local n, from = 0, 1
+    while words ~= "" do -- an empty one is found everywhere, for ever
+        local first, last = text:find(words, from, true)
+        if not first then return n end
+        n, from = n + 1, last + 1
+    end
+    return n
+end
+
+-- Whether another mage's Wooty could take this /yell or /say for a customer's:
+-- a food or water order, a portal request, or a city that changes the ticket
+-- they hold for you. As the least careful one reads it: a portal word or a
+-- city is enough, "selling" doesn't excuse it, and who sent it isn't known.
+-- Your own keywords are left out: other mages don't have them.
+local function soundsLikeCustomer(text)
+    ns.Match.SetCustom(nil)
+    local fine, result = pcall(function()
+        local parsed = ns.Match.Parse(text)
+        return parsed.service or parsed.dest ~= nil or ns.Match.ParseOrder(text, true) ~= nil
+    end)
+    ns.Match.SetCustom(ns.db) -- put back whatever happened
+    return not fine or result
+end
+
+-- The food or water yell (2.5.1): a right-click on the bar's Food or Water
+-- button. Returns exactly what will be sent, and why if that isn't your own
+-- wording; or nil and why nothing will be.
+function Shop.SupplyText(kind)
+    -- what the order button hands over and the reply to an order quotes: the
+    -- best full stack. Without one, the best there is.
+    local best = stacksFor(kind)[1]
+    local stock = best and Shop.StockPart(kind, best.name, best.level, best.price) or Shop.StockText(nil, kind)
+    if not stock then
+        for _, entry in ipairs(Shop.ScanGoods()) do
+            if entry.kind == kind and entry.count > 0 then
+                return nil, "None of the " .. kind .. " in your bags is ticked for sale. Tick it in Settings > Food & Water."
+            end
+        end
+        return nil, "You have no " .. kind .. " in your bags to sell. What you sell is ticked in Settings > Food & Water."
+    end
+    -- the game can leave an item's name blank for a moment: say "water", not nothing
+    stock = stock:gsub("^%s*$", kind):gsub("^%s*%(", kind .. " (")
+    -- or the place's: "Mage selling level 55 water!"
+    local template, place = ns.db.messages.announceStock, ns.Where(true):gsub("^, ", ""):gsub(", $", "")
+    if place == "" then template = template:gsub(" in %%location%%", "") end
+    local full = ns.Format(template, { stock = stock, location = place, short = true })
+    if not full:find("%S") then
+        return nil, "Your food and water yell is empty. Write one in Settings > Messages."
+    end
+    local text, why = fitChat(full), nil
+    if not text or times(text, stock) < times(full, stock) then -- the item or its price was cut
+        why = "Your message is too long for chat, so this uses the standard wording."
+    elseif place == "" and template:lower():find("%location%", 1, true) then
+        why = "The game gives no name for this place right now, so this uses the standard wording."
+    elseif soundsLikeCustomer(text) then
+        why = "Other mages' Wooty could take your message or location for a customer's, so this uses the standard wording."
+    else
+        return text
+    end
+    -- the standard wording, with only the city or zone
+    local city = ns.MyCity()
+    place = city and ns.CityName(city, true) or ns.MyZone()
+    local standard = ns.DefaultMessage("announceStock")
+    if place == "" then standard = standard:gsub(" in %%location%%", "") end
+    text = ns.Format(standard, { stock = stock, location = place })
+    if #text > 255 or soundsLikeCustomer(text) then
+        return nil, "Other mages' Wooty could take this for a customer's, even in the standard wording, so your " .. kind
+            .. " can't be announced here."
+    end
+    return text, why
+end
+
+local SUPPLY_GAP = 3 -- seconds: a double-click yells once
+local lastSupply = {}
+
+-- What a right-click would do right now, for the click and the tooltip alike:
+-- as Shop.SupplyText, but nil and why while yells are paused.
+function Shop.SupplyNow(kind)
+    if ns.UI.DemoOn and ns.UI.DemoOn() then
+        return nil, "Demo is on, so the Food and Water buttons don't yell. Click Clear demo to use them."
+    elseif ns.onCall or ns.MageCalls and ns.MageCalls.HasRide() then
+        return nil, "Food and water yells are paused during On call and while finishing a ride."
+    elseif ns.ChatLocked() then
+        return nil, "The game has locked chat for now, so your " .. kind .. " can't be announced. Try again in a moment."
+    end
+    return Shop.SupplyText(kind)
+end
+
+function Shop.AnnounceSupply(kind)
+    local now = GetTime()
+    if lastSupply[kind] and now - lastSupply[kind] < SUPPLY_GAP then return false end
+    local text, why = Shop.SupplyNow(kind)
+    if not text then
+        ns.Print(why)
+        return false
+    end
+    local sent = ns.SendChat(text, ns.db.announceChannel == "SAY" and "SAY" or "YELL")
+    if sent then
+        lastSupply[kind] = now
+        if why then ns.Print(why) end
+    end
+    return sent
+end
 end
 
 -- Marking uses secure actions configured by UI.lua. Slash commands are

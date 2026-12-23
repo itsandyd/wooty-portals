@@ -709,6 +709,35 @@ local function buildMessages(page)
         "The game only lets addons /yell on a click. The first goes out when you left-click a portal button, as the cast starts. Right-click the button while the portal is up to yell again without casting: the second while it has more than 30 seconds left, the third (last call) after that.",
         true)
 
+    heading(page, "Food and water announcement")
+    messageField(page, "announceStock")
+    note(page,
+        "Right-click Food or Water on the bar to announce the best you have ticked on the Food & Water tab, full stacks first, in the same chat as the portal announcements. |cff69ccf0%stock%|r is its level, and your price if you set one. A message too long for chat is shortened at a whole word. The standard wording goes out instead, with just your city or zone, if the item or its price wouldn't fit, or if other mages' Wooty could take you for a customer (say your message or exact spot mentions a portal, or sounds like an order). This is what a right-click would say now:",
+        true)
+    local yells, yellFrame = note(page, " ")
+    local function showYells()
+        local lines = {}
+        for _, kind in ipairs({ "food", "water" }) do
+            local words, why = ns.Shop.SupplyNow(kind)
+            lines[#lines + 1] = (kind == "food" and "Food: " or "Water: ") .. (words and "|cff69ccf0" .. words .. "|r" or "nothing to send.")
+                .. (why and " |cffff8040" .. why .. "|r" or "")
+        end
+        local all = table.concat(lines, "\n")
+        if yells:GetText() ~= all then
+            yells:SetText(all)
+            reflow(page)
+        end
+    end
+    onRefresh(page, showYells)
+    local sinceYells = 0
+    yellFrame:SetScript("OnUpdate", function(_, elapsed) -- follows your typing, spot, prices, bags and pauses
+        sinceYells = sinceYells + elapsed
+        if sinceYells >= 0.5 then
+            sinceYells = 0
+            showYells()
+        end
+    end)
+
     heading(page, "Channel advert (the AD button on the bar)")
     -- one tick box per channel you're in, plus ones ticked earlier that aren't joined right now
     local extra, seen = {}, {}
