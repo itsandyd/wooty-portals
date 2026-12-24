@@ -66,11 +66,18 @@ function D.TownCounts()
     local counts, now = {}, GetTime()
     if not T.Available() then return counts end
     for _, row in pairs(offers) do
-        if now < row.expires and not row.busy and not ns.Shop.IsBlocked(row.name) then
+        if now < row.expires and not row.busy and not row.shopSince and not ns.Shop.IsBlocked(row.name) then
             counts[row.town] = (counts[row.town] or 0) + 1
         end
     end
     return counts
+end
+
+-- This mage has since said their ordinary shop is open ("Count me"), so an offer
+-- still held is an old one whose end was missed. It stops counting for the
+-- Cities tab until they send a new one.
+function D.ShopSince(key)
+    if offers[key] then offers[key].shopSince = true end
 end
 
 T.On("O", function(fields, sender, route)

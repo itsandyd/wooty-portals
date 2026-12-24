@@ -1,5 +1,5 @@
 -- WootyNet: a hidden chat channel that carries only Wooty add-on messages
--- (leaderboard rows and On call offers), so Wooty players find each other
+-- (leaderboard rows, On call offers and "Count me" shops), so Wooty players find each other
 -- without joining the visible WootyPortals channel. It is joined after login,
 -- kept out of every chat window, never sent visible chat, and left alone when
 -- the game's ten-channel limit is reached or the server refuses it; the

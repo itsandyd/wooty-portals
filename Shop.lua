@@ -174,6 +174,7 @@ function Shop.SetOpen(open)
         if not ns.onCall then ns.Print("The portal shop is |cffff4040closed|r.") end
     end
     refreshUI()
+    if ns.Cities then ns.Cities.CheckShare() end -- "Count me" (2.7.0)
 end
 
 function Shop.Toggle()
@@ -5496,7 +5497,8 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
         elseif state == "joined" then
             ns.Print("Sharing data with other Wooty players in the background (hidden WootyNet channel). /wooty net off stops it.")
         elseif state == "off" then
-            ns.Print("Background sharing with other Wooty players is off. /wooty net on turns it back on.")
+            ns.Print("Background sharing with other Wooty players is off. /wooty net on turns it back on."
+                .. (ns.char.countMe and not ns.customerMode and " Count me is still ticked, so your open shop's city can still go to your guild and the WootyPortals channel. To stop that, type /wooty cities and untick it." or ""))
         elseif state == "left" or state:find("^refused") then
             ns.Print("WootyNet isn't joined (" .. state .. "), and Wooty won't try again by itself this session. Type /wooty net on to try now.")
         else
@@ -5656,7 +5658,7 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
         print("  /wooty show | hide | reset - the shop bar")
         print("  /wooty minimap - show or hide the minimap button")
         print("  /wooty stats - earnings report")
-        print("  /wooty cities - buyers and On call mages in each city")
+        print("  /wooty cities - buyers and Wooty mages in each city")
         print("  /wooty new - what's new in this version")
         print("  /wooty tip <amount> [name] - log a tip by hand, e.g. /wooty tip 30s Thrall")
         print("  /wooty runes <number> - count that many earlier portals' runes against your tips")

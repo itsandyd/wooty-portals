@@ -1,7 +1,8 @@
 -- Cities.lua: the Cities tab's numbers (2.6.0). How many people asked for a
 -- portal in each city in the last hour, counted from this player's own chat,
--- and how many On call mages are there. It only counts, with the shop open or
--- closed: it never invites, whispers, adds a row, saves or sends anything.
+-- and how many Wooty mages are there. Counting never invites, whispers, adds
+-- a row, saves or sends anything. "Count me" (2.7.0, off by default) is the
+-- one thing here that sends: see "Open shops".
 local _, ns = ...
 local Cities = {}
 ns.Cities = Cities
@@ -15,7 +16,7 @@ local TICK = 5
 local askers = {}
 local listened = {} -- { start, stop } times spent in Trade with chat readable, oldest first
 local lastTick -- the last check, if it was listening then
-local loading = false -- a loading screen is up
+local loading = {} -- [event pair] = true while either says a loading screen is up
 
 local function locked()
     return ns.ChatLocked() or (InChatMessagingLockdown and InChatMessagingLockdown()) or false
@@ -113,6 +114,217 @@ local function onChat(event, text, sender, _, channelName, _, _, zoneChannelID, 
     if place ~= nil then asker.place, asker.placeAt = place, now end
 end
 
+---------------------------------------------------------------------------
+-- Open shops (2.7.0): the "L" message. A mage who ticks "Count me" tells the
+-- guild, WootyNet and the WootyPortals channel which listed city their open
+-- shop is in, then "" when it isn't there any more.
+---------------------------------------------------------------------------
+local SETTLE, SHOP_TTL, MAX_SHOPS, LATE, CLOSED_GAP = 60, 540, 256, 30, 45
+
+local ROUTES = { "NET", "CHANNEL", "GUILD" } -- WootyNet, WootyPortals, guild
+
+-- Other mages: [T.Key] = { name, place, at }, in memory only.
+local shops = {}
+-- [T.Key] = when they last said it isn't open. An older message can still come in
+-- late on another route, so a city this soon after isn't news: a mage's own
+-- add-on leaves longer than this between the two (CLOSED_GAP).
+local ended = {}
+
+local function shopEnded(key)
+    if ns.customerMode ~= false then return end
+    shops[key], ended[key] = nil, GetTime()
+end
+
+local function forgetShops(now)
+    for key, at in pairs(ended) do
+        if now - at >= LATE then ended[key] = nil end
+    end
+    for key, shop in pairs(shops) do
+        if now - shop.at >= SHOP_TTL or ns.Shop.IsBlocked(shop.name) then shops[key] = nil end
+    end
+end
+
+ns.Transport.On("L", function(fields, sender)
+    local key, now = ns.Transport.Key(sender), GetTime()
+    if fields.place == "" then shopEnded(key); return end
+    if ended[key] and now - ended[key] < LATE then return end -- checks can pause for a loading screen
+    if not shops[key] then
+        forgetShops(now)
+        local oldest, count = nil, 0
+        for k, shop in pairs(shops) do
+            count = count + 1
+            if not oldest or shop.at < shops[oldest].at then oldest = k end
+        end
+        if count >= MAX_SHOPS then shops[oldest] = nil end
+    end
+    shops[key] = { name = sender, place = fields.place, at = now }
+    ns.Discovery.ShopSince(key)
+end)
+-- An On call offer, or the end of one, is from a mage whose open shop has
+-- closed, even if the message saying so was lost.
+for _, kind in ipairs({ "O", "F" }) do
+    ns.Transport.On(kind, function(_, sender) shopEnded(ns.Transport.Key(sender)) end)
+end
+
+-- This mage. spot: the listed city the open shop is in with the box ticked, or
+-- nil, and since when.
+local spot, spotAt
+local closedAt -- when a "closed" last went out, on any route
+local refusedAt -- when one was last refused; it may have arrived all the same
+-- What each route's listeners were last told: [route] = { city, on, sure, at, untilAt, again, guild }.
+-- on: they may be counting you, in this city, until untilAt. sure: the game took
+-- the last message, at that time. again: when to repeat it. guild: which one.
+-- city "?": a new city was refused, so they may have that one or the one before it.
+local told = {}
+local jobs = {} -- [route] = the one message in the queue
+local failed = {} -- [route] = { place, untilAt }: it didn't go out; when to try it again
+local lost = {} -- [route] = how often the channel was lost, so a late answer about a message is known to be old
+
+-- What others may still be counting is kept for a /reload, for this character.
+local function save(route)
+    if type(ns.char.counted) ~= "table" then ns.char.counted = {} end
+    local last = told[route]
+    ns.char.counted[route] = last and last.on and { city = last.city, guild = last.guild,
+        untilAt = time() + math.ceil(last.untilAt - GetTime()) } or nil
+end
+
+-- Only a whole record counts: a damaged one mustn't send anything.
+local function restore()
+    local all = type(ns.char.counted) == "table" and ns.char.counted or {}
+    ns.char.counted = nil
+    for _, route in ipairs(ROUTES) do
+        local saved = type(all[route]) == "table" and all[route] or {}
+        local left = type(saved.untilAt) == "number" and saved.untilAt - time() or 0
+        if left > 0 and left <= SHOP_TTL + 1 and type(saved.city) == "string" and (ns.CityByKey[saved.city] or saved.city == "?")
+            and (route ~= "GUILD" or type(saved.guild) == "string") then
+            told[route] = { city = saved.city, guild = saved.guild, on = true, at = 0, untilAt = GetTime() + left, again = 0 }
+            save(route)
+        end
+    end
+end
+
+-- Brings spot up to date. False while the game can't say where you are.
+local function look()
+    local place
+    if ns.customerMode == false and ns.char and ns.char.countMe == true and ns.open and not ns.onCall then
+        local town
+        if not next(loading) then town = here("SAY") end
+        if town == nil then return false end
+        place = listedCity(town or nil)
+    end
+    if place ~= spot then
+        spot, spotAt = place, GetTime()
+        for _, last in pairs(told) do last.again = 0 end -- say it afresh next time: On call may have ended the last one
+    end
+    return not next(loading)
+end
+
+-- Your guild's name, or nil when you have none or the game hasn't said yet.
+local function guildName()
+    local name = GetGuildInfo and GetGuildInfo("player")
+    return not ns.IsSecret(name) and type(name) == "string" and name ~= "" and name or nil
+end
+
+-- What this route's listeners were last told. Another guild's record is kept, in
+-- case you go back, but says nothing about this one.
+local function lastTold(route)
+    local last = told[route]
+    if last and route == "GUILD" and last.guild ~= guildName() then return nil end
+    return last
+end
+
+-- What this route's listeners should hear now: a city, "" to stop counting you,
+-- or nil for nothing. Asked again just before each message goes out.
+local function wanted(route)
+    if not look() then return nil end
+    if route == "GUILD" and not guildName() then return nil end -- which guild would hear it?
+    local last, now = lastTold(route), GetTime()
+    if spot and now - spotAt >= SETTLE and now - (closedAt or -CLOSED_GAP) >= CLOSED_GAP then return spot end
+    if not last or not last.on or now >= last.untilAt then return nil end
+    if spot and last.city == spot then return nil end -- back within the minute, or just reloaded: still right
+    return ""
+end
+
+local function retryLater(route, place)
+    failed[route] = { place = place, untilAt = GetTime() + 15 }
+end
+
+local function send(route, place)
+    local job = { place = place }
+    local before, guild -- lost[route] and the guild as it went out
+    jobs[route] = job
+    job.handle = ns.Transport.Send("L", { place = place, version = ns.VERSION }, route == "GUILD" and "GUILD" or "CHANNEL", nil, {
+        skip = route ~= "GUILD" and { [route == "NET" and "CHANNEL" or "NET"] = true } or nil,
+        sync = true,
+        valid = function()
+            before, guild = lost[route], route == "GUILD" and guildName() or nil
+            return wanted(route) == place
+        end,
+        done = function(sent, reason)
+            if jobs[route] == job then jobs[route] = nil end
+            local now, last = GetTime(), told[route]
+            if sent and place == "" then closedAt = now end
+            if reason == "refused" and place == "" then refusedAt = now end
+            if sent and lost[route] ~= before then sent, reason = false, "refused" end -- the channel went as it was sent
+            if sent then failed[route] = nil end -- an earlier refusal is over
+            if place == "" then
+                if sent and last then
+                    last.on, last.sure, last.at = false, true, now
+                    save(route)
+                end
+            elseif sent or reason == "refused" then -- a refusal isn't proof that nobody got it
+                local mixed = not sent and last and last.guild == guild and last.on and last.city ~= place
+                -- too soon after a "closed" that may have arrived, it may not have counted: say it again early
+                local early = now - (refusedAt or -CLOSED_GAP) < CLOSED_GAP
+                told[route] = { city = mixed and "?" or place, guild = guild, on = true, sure = sent, at = now,
+                    untilAt = now + SHOP_TTL, again = now + (early and CLOSED_GAP or 225 + math.random(0, 25)) }
+                save(route)
+            end
+            -- "route": it went away first, and is told as soon as it's back
+            if not sent and reason ~= "cancelled" and reason ~= "stale" and reason ~= "route" then retryLater(route, place) end
+        end,
+    })
+    if not job.handle then
+        jobs[route] = nil
+        retryLater(route, place)
+    end
+end
+
+-- Every few seconds, and at once when the shop opens or closes or the box changes.
+function Cities.CheckShare()
+    local routes, now = nil, GetTime()
+    for _, route in ipairs(ROUTES) do
+        if told[route] and now >= told[route].untilAt then -- nobody counts you from it any more
+            told[route] = nil
+            save(route)
+        end
+        local place, job, last, miss = wanted(route), jobs[route], lastTold(route), failed[route]
+        if job and job.place ~= place then
+            jobs[route] = nil
+            ns.Transport.Cancel(job.handle)
+            job = nil
+        end
+        if place and not job and not (miss and miss.place == place and now < miss.untilAt)
+            and not (last and last.on and last.sure and last.city == place and now < last.again) and ns.Transport.CanSendNow() then
+            if not routes then
+                routes = ns.Transport.ChannelLabels()
+                routes.GUILD = IsInGuild and IsInGuild() or nil
+            end
+            if routes[route] then send(route, place) end
+        end
+    end
+end
+
+-- Left or refused, perhaps just after a message seemed to go out: tell them again once it's back.
+ns.Transport.OnChannelLost(function(route)
+    lost[route] = (lost[route] or 0) + 1
+    local last = told[route]
+    if last and (last.on or GetTime() - last.at < 10) then
+        last.on, last.sure = true, false
+        save(route)
+    end
+end)
+
 -- In Trade now? It's only joined in cities. The channel's ID, where the game
 -- gives it, works in every language.
 local function inTrade()
@@ -133,12 +345,9 @@ local function inTrade()
     return false
 end
 
-local function tick()
-    if ns.customerMode ~= false then return end
-    local now = GetTime()
-    forgetOld(now)
+local function listen(now)
     while listened[1] and listened[1].stop <= now - HOUR do table.remove(listened, 1) end
-    if loading or locked() or not inTrade() then lastTick = nil; return end
+    if next(loading) or locked() or not inTrade() then lastTick = nil; return end
     if lastTick and now - lastTick <= TICK * 3 then
         listened[#listened].stop = now
     else -- just started, or back from a loading screen or another long gap
@@ -147,11 +356,23 @@ local function tick()
     lastTick = now
 end
 
-local LOADING = { PLAYER_LEAVING_WORLD = true, LOADING_SCREEN_ENABLED = true,
-    PLAYER_ENTERING_WORLD = false, LOADING_SCREEN_DISABLED = false }
-local function onLoading(started)
-    if started and lastTick then tick() end -- up to the loading screen, not through it
-    loading, lastTick = started, not started and lastTick or nil
+local function tick()
+    if ns.customerMode ~= false then return end
+    local now = GetTime()
+    forgetOld(now)
+    forgetShops(now)
+    Cities.CheckShare()
+    listen(now)
+end
+
+-- Two pairs of events mark a loading screen. It's over when both have ended.
+local LOADING = { PLAYER_LEAVING_WORLD = { "world", true }, PLAYER_ENTERING_WORLD = { "world" },
+    LOADING_SCREEN_ENABLED = { "screen", true }, LOADING_SCREEN_DISABLED = { "screen" } }
+local function onLoading(pair, started)
+    if started and lastTick then listen(GetTime()) end -- up to the loading screen, not through it
+    loading[pair] = started
+    if started then lastTick = nil end
+    look() -- where it ended, in case you move again before the next check
 end
 
 function Cities.ListenedMinutes()
@@ -164,12 +385,12 @@ function Cities.ListenedMinutes()
     return math.floor(seconds / 60)
 end
 
--- Why On call mages can't be seen, or nil when they can.
+-- Why other mages can't be seen, or nil when they can.
 local WHY = {
     account = "this account can't use add-on messages.",
     unsupported = "this client doesn't support add-on messages.",
     ["addon-lockdown"] = "the game blocked add-on messages for this session.",
-    instance = "calls are paused while the game says you're in an instance.",
+    instance = "Wooty pauses sending add-on messages while the game says you're in an instance.",
     lockdown = "the game has locked chat for now.",
     ["channel-off"] = "you're not connected to other Wooty players. Type /wooty net on, or join a guild.",
 }
@@ -179,7 +400,7 @@ local function noMages()
     return WHY[detail] or WHY[reason] or "you're not connected to other Wooty players yet."
 end
 
--- What the tab shows: cities = { { key, mages (others), you, buyers } } in the
+-- What the tab shows: cities = { { key, mages (others, each once), you, buyers } } in the
 -- usual order, unknown (buyers who didn't say where), minutes, noMages.
 function Cities.Report()
     local now, buyers, unknown = GetTime(), {}, 0
@@ -195,12 +416,17 @@ function Cities.Report()
         end
     end
     local why, mages = noMages(), {}
-    for town, count in pairs(why and {} or ns.Discovery.TownCounts()) do
+    local function add(town, count)
         local city = listedCity(town)
         if city then mages[city] = (mages[city] or 0) + count end
     end
+    if not why then
+        forgetShops(now)
+        for _, shop in pairs(shops) do add(shop.place, 1) end
+        for town, count in pairs(ns.Discovery.TownCounts()) do add(town, count) end
+    end
     local offer = ns.MageCalls.Presence() -- what other players are told: nothing while you're busy
-    local mine = offer and listedCity(offer.town)
+    local mine = offer and listedCity(offer.town) or look() and spot
     local report = { cities = {}, unknown = unknown, minutes = Cities.ListenedMinutes(), noMages = why }
     for _, city in ipairs(ns.myPortals or {}) do
         report.cities[#report.cities + 1] = { key = city.key, mages = mages[city.key] or 0, you = mine == city.key,
@@ -214,11 +440,17 @@ for _, event in ipairs({ "PLAYER_LOGIN", "CHAT_MSG_CHANNEL", "CHAT_MSG_SAY", "CH
     frame:RegisterEvent(event)
 end
 for event in pairs(LOADING) do pcall(frame.RegisterEvent, frame, event) end -- a client without one of these errors
+-- Leaving the city, even for a moment between two checks, starts "Count me"'s minute again.
+local MOVED = { ZONE_CHANGED = true, ZONE_CHANGED_INDOORS = true, ZONE_CHANGED_NEW_AREA = true }
+for event in pairs(MOVED) do frame:RegisterEvent(event) end
 frame:SetScript("OnEvent", function(_, event, ...)
     if event == "PLAYER_LOGIN" then
         C_Timer.NewTicker(TICK, tick)
-    elseif LOADING[event] ~= nil then
-        onLoading(LOADING[event])
+        if ns.customerMode == false then restore() end
+    elseif LOADING[event] then
+        onLoading(unpack(LOADING[event]))
+    elseif MOVED[event] then
+        Cities.CheckShare()
     else
         onChat(event, ...)
     end

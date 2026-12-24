@@ -182,6 +182,7 @@ local flag = {
     write = function(v) if v == false then return "0" elseif v == true then return "1" end end,
 }
 local city = textField(function(v) return ns.CityByKey[v] end)
+local place = textField(function(v) return v == "" or ns.CityByKey[v] end) -- "": not in one, or closed
 local destinations = {
     read = function(s)
         local result, seen = {}, {}
@@ -207,7 +208,7 @@ local destinations = {
 local money, count = integer(0, 9999999999999), integer(0, 999999999)
 local types = {
     id = textField(function(v) return #v <= 24 and v:match("^[%w_%-]+$") end),
-    mode = choice("local remote"), destination = city, destinations = destinations,
+    mode = choice("local remote"), destination = city, destinations = destinations, place = place,
     town = textField(function(v)
         return safeText(v, 64) and (v == "" or v:match("^[%a\128-\255][%a\128-\255 '%-]*$"))
     end),
@@ -258,6 +259,12 @@ schema("W", board, 2, "") -- withdraw the sender's row
 -- Older clients have no schema for these kinds and drop them unread.
 schema("V", private, 3, "subject seen level week weekCopper weekTips lifeCopper lifeTips buyers version")
 schema("Z", private, 2, "subject seen")
+-- 2.7.0: the portal city this mage's open shop is in, or "" once it isn't
+-- ("Count me", Cities.lua). It waits behind everything else. quiet: hearing one
+-- only reaches a mage's handler. It doesn't make the sender a known peer, who would
+-- be sent leaderboard rows and remembered.
+schema("L", directory, 4, "place version")
+schemas.L.quiet = true
 
 local function encode(kind, data)
     local s = schemas[kind]
@@ -580,6 +587,24 @@ local function chatSent(_, chatType, _, target)
     if not ns.IsSecret(chatType, target) and chatType == "WHISPER" then stamp(chatWhispers, target) end
 end
 
+-- A quiet kind has its own limits, so it can't use up the room rides need: 120
+-- packets, and 10 from one sender, in ten seconds, all forgotten after them. A copy
+-- on another route is the same news.
+local quiet
+local function admitQuiet(key, wire)
+    local now = GetTime()
+    if not quiet or now >= quiet.till then -- timers can be late, after a loading screen
+        local window = { count = 0, from = {}, till = now + 10 }
+        quiet = window
+        C_Timer.After(10, function() if quiet == window then quiet = nil end end)
+    end
+    local from = quiet.from[key] or { count = 0 }
+    if from.wire == wire or from.count >= 10 or quiet.count >= 120 then return false end
+    from.wire, from.count, quiet.count = wire, from.count + 1, quiet.count + 1
+    quiet.from[key] = from
+    return true
+end
+
 local rateStart, received = 0, 0
 local function remember(key, name)
     local now = GetTime()
@@ -685,6 +710,12 @@ local function receive(prefix, wire, route, raw, _, _, localID, channelName)
     end
     local data = decode(wire, kind)
     if not data then return rejectPacket(kind, "schema") end
+    if s.quiet then
+        if ns.customerMode ~= false or not admitQuiet(key, wire) then return end
+        receivedByRoute[path] = (receivedByRoute[path] or 0) + 1
+        for _, fn in ipairs(listeners[kind] or {}) do invoke(fn, data, sender, route, raw, path) end
+        return
+    end
     local function heardOn(peer)
         if channel and peer then
             peer.on = peer.on or {}
@@ -717,7 +748,8 @@ end
 local function finish(job, ok, reason)
     job.handle.state = ok and "sent" or "dropped"
     job.handle.reason = reason
-    if job.done then C_Timer.After(0, function() job.done(ok, reason) end) end
+    if job.sync then invoke(job.done, ok, reason)
+    elseif job.done then C_Timer.After(0, function() job.done(ok, reason) end) end
 end
 
 function T.Cancel(handle)
@@ -795,7 +827,10 @@ local function sendOnce(job, target, c)
         job.handle.throttled = true
         job.backoff = math.min(8, (job.backoff or INTERVAL / 2) * 2)
         -- A channel copy's throttle is that job's own wait (job.wait), not everyone's.
-        nextSend = c and GetTime() + INTERVAL or GetTime() + job.backoff
+        -- Nor is a quiet kind's: nothing else waits for it.
+        local waits = schemas[job.kind].quiet
+        nextSend = GetTime() + ((c or waits) and INTERVAL or job.backoff)
+        if waits and not c then job.readyAt = GetTime() + math.max(4, job.backoff) end
         return false, "retry"
     end
     if result == 12 and job.route == "WHISPER" then return false, "offline" end
@@ -902,6 +937,7 @@ end
 -- failure. ttl is seconds (default 30, maximum 120). A pure valid() predicate
 -- checks the owning feature's current consent, roster, pending ID etc. before
 -- each real attempt. done(ok, reason) runs after completion, including eviction.
+-- opts.sync: it runs at once instead, so a /reload can't come in between. It mustn't call back in here.
 function T.Send(kind, fields, route, target, opts)
     if ns.IsSecret(kind, fields, route, target) then return nil, "schema" end
     local s = schemas[kind]
@@ -942,7 +978,7 @@ function T.Send(kind, fields, route, target, opts)
         for label in pairs(opts.skip or {}) do copied[label == "NET" and "net" or "visible"] = true end
     end
     queue[#queue + 1] = { kind = kind, wire = wire, route = route, target = target, priority = s.priority, copied = copied, skipFn = skipFn, wait = {}, copied_cb = opts.copied,
-        expires = GetTime() + ttl, valid = opts.valid, done = opts.done, handle = handle }
+        expires = GetTime() + ttl, valid = opts.valid, done = opts.done, sync = opts.sync and opts.done ~= nil, handle = handle }
     schedule(math.max(0, nextSend - GetTime()))
     return handle
 end

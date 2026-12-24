@@ -2,13 +2,21 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.6.0"
+ns.VERSION = "2.7.0"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.7.0",
+        { mage = {
+            text = "The Cities tab can now count open shops, not only On call mages. To be counted, tick Count me on the Cities tab (type /wooty cities). It's off unless you tick it, for each character. While your shop is open in a city on the list, other Wooty players' add-ons then receive your character name, the city and your Wooty version, through your guild, the hidden WootyNet channel and the WootyPortals channel (those you're in). The list only shows a count. Untick it to stop. Mages who haven't ticked it, or haven't updated, aren't counted unless they're On call, so the real numbers may be higher.",
+            button = "Open Cities", open = function() ns.Options.Toggle("cities") end,
+          },
+          customer = "Mages can now choose to tell other Wooty mages which city their open shop is in. Your add-on ignores those messages, and nothing new is sent from this character." },
+    },
     {
         version = "2.6.0",
         { mage = {
@@ -461,6 +469,7 @@ local CHAR_DEFAULTS = {
     -- channelPromptTries (no default): showings the game closed before they could be read
     channelWelcomed = false, -- the one-time "joined /N" line was printed
     channelShown = false, -- the channel was added to the main chat tab once
+    countMe = false, -- tell other Wooty mages which city the open shop is in (Cities tab, 2.7.0)
     wootyNet = true, -- share data with other Wooty players over the hidden WootyNet channel
 }
 
@@ -531,6 +540,7 @@ function ns.InitDB()
     if WootyPortalsCharDB.channel == nil then WootyPortalsCharDB.channel = mage end
     mergeDefaults(WootyPortalsCharDB, CHAR_DEFAULTS)
     ns.char = WootyPortalsCharDB
+    ns.char.countMe = ns.char.countMe == true -- a damaged value isn't consent
     ns.char.takeCalls = nil -- the old shop setting never starts an On call shift
     if not ns.char.tour then
         if newSetup then ns.char.newsSince = ns.VERSION end

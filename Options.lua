@@ -166,7 +166,7 @@ local function check(page, title, tbl, key, fraction, hint, onChange)
     icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
     icon:Hide()
 
-    local label = text(frame, "GameFontHighlight")
+    local label = text(frame, page.labelFont or "GameFontHighlight")
     label:SetPoint("TOPLEFT", 22, -3)
     label:SetWidth(width - 24)
     label:SetWordWrap(true)
@@ -175,7 +175,7 @@ local function check(page, title, tbl, key, fraction, hint, onChange)
     local height = 20
     local hintText
     if hint then
-        hintText = text(frame, "GameFontHighlightSmall", C.dim[1], C.dim[2], C.dim[3])
+        hintText = text(frame, page.smallFont or "GameFontHighlightSmall", C.dim[1], C.dim[2], C.dim[3])
         hintText:SetPoint("TOPLEFT", 22, -21)
         hintText:SetWidth(width - 24)
         hintText:SetWordWrap(true)
@@ -1415,11 +1415,12 @@ local function buildStats(page)
     })
 end
 
--- Buyers and On call mages by city (2.6.0, Cities.lua). It only shows counts,
--- and opening it sends nothing.
+-- Buyers and Wooty mages by city (2.6.0, Cities.lua). It only shows counts,
+-- and opening it sends nothing; only ticking "Count me" (2.7.0) does.
 local function buildCities(page)
     page.headingFont = UI.CustomerFont("GameFontNormal")
     page.smallFont = UI.CustomerFont("GameFontHighlightSmall")
+    page.labelFont = UI.CustomerFont("GameFontHighlight")
     heading(page, "Where to set up")
     local columns = { .4, .3, .3 }
     local function row(color)
@@ -1454,7 +1455,7 @@ local function buildCities(page)
     end
     local function seen(count) return count > 0 and tostring(count) or "none seen" end
 
-    set(row(C.accent), "City", "On call mages", "Buyers, last hour")
+    set(row(C.accent), "City", "Wooty mages", "Buyers, last hour")
     local function listed()
         local keys = {}
         for i, city in ipairs(ns.myPortals or {}) do keys[i] = city.key end
@@ -1465,12 +1466,20 @@ local function buildCities(page)
     for _, city in ipairs(ns.myPortals or {}) do rows[city.key] = row() end
     local unknown = row(C.dim)
     newLine(page, 8)
+    local refresh
+    check(page, "Count me: show other Wooty mages which city my open shop is in", ns.char, "countMe", 1,
+        nil, function()
+            ns.Cities.CheckShare()
+            refresh()
+        end)
+    note(page, "Off unless you tick it. Other Wooty players' add-ons receive your character name, the city your shop is open in and your Wooty version, while it's open. The list only shows a count. It's sent as hidden add-on messages to your guild, WootyNet and the WootyPortals channel (those you're in): once your shop has been open with this ticked for a minute in a city on this list, then about every 4 minutes. When you close it, go On call, leave the city or untick this, they're told to stop counting you. If that doesn't reach them, or you log out, they can go on counting you for up to 9 minutes. This character only.", true) -- not part of the box, so a click on it changes nothing
+    newLine(page, 8)
     note(page, "Buyers: people Wooty heard ask for a portal in the last hour, counted once each. It listens to /say, /yell and the channels you've joined, except LocalDefense, even ones hidden from your chat window. Whispers, party, raid and guild chat, pickup requests and players you've blocked don't count. If they say they're in a city on this list, they count there. Otherwise people in General, /say and /yell count for the city you're in, if any, and people in other channels who name another place are left out.", true)
     local listened = { (note(page, "", true)) }
     local mages = { (note(page, "", true)) }
     finish(page)
 
-    local function refresh()
+    refresh = function()
         local report = ns.Cities.Report()
         local changed = set(unknown, "Didn't say where", "", seen(report.unknown))
         for _, city in ipairs(report.cities) do
@@ -1480,8 +1489,8 @@ local function buildCities(page)
             if rows[city.key] then changed = set(rows[city.key], city.key, count, seen(city.buyers)) or changed end
         end
         changed = set(listened, "Listened for " .. report.minutes .. " of the last 60 minutes. Only time you were in Trade counts.") or changed
-        changed = set(mages, report.noMages and "On call mages can't be shown: " .. report.noMages
-            or "On call mages: Wooty mages there whose On call offer you got in the last 90 seconds. Some may have just left, and mages with an ordinary open shop aren't counted. You're added while you're On call and ready, even if your offer hasn't gone out yet.") or changed
+        changed = set(mages, report.noMages and "Wooty mages can't be shown: " .. report.noMages
+            or "Wooty mages: other mages you've heard from there, counted once each. That's On call mages whose offer you got in the last 90 seconds, and open shops with Count me ticked that you heard from in the last 9 minutes. Some may have just left. Players you've blocked don't count. Open shops that haven't ticked it aren't counted either, so the real number may be higher, and \"none seen\" doesn't mean nobody is there. You're added while you're On call and ready, or while your shop is open there with Count me ticked, even if others haven't been told yet.") or changed
         if changed then reflow(page) end
     end
     onRefresh(page, refresh)
@@ -1849,7 +1858,7 @@ local function buildGeneral(page)
             ns.Channel.Set(value)
         end)
     check(page, "Share data with other Wooty players in the background (hidden channel)", ns.char, "wootyNet", 1,
-        "Lets the leaderboard and On call find other Wooty players through a hidden channel, WootyNet. It never shows in your chat windows and carries no chat. This character only. Same as /wooty net on | off.", function(value)
+        "Lets the leaderboard, On call and the Cities tab find other Wooty players through a hidden channel, WootyNet. It never shows in your chat windows and carries no chat. Turning it off doesn't turn off Count me on the Cities tab, which can also use your guild and the WootyPortals channel. This character only. Same as /wooty net on | off.", function(value)
             ns.Net.Set(value)
         end)
 
@@ -1895,7 +1904,7 @@ local function buildGeneral(page)
 
     heading(page, "Commands")
     note(page,
-        "|cff69ccf0/wooty|r  settings\n|cff69ccf0/wooty open|r, |cff69ccf0/wooty close|r  open or close the shop\n|cff69ccf0/wooty show|r, |cff69ccf0/wooty hide|r, |cff69ccf0/wooty reset|r  the bar\n|cff69ccf0/wooty minimap|r  show or hide the minimap button\n|cff69ccf0/wooty stats|r  earnings report\n|cff69ccf0/wooty cities|r  buyers and On call mages in each city\n|cff69ccf0/wooty board|r  mage leaderboard\n|cff69ccf0/wooty tour|r  the step-by-step tour of the settings\n|cff69ccf0/wooty new|r  what's new in this version\n|cff69ccf0/wooty channel on|r, |cff69ccf0/wooty channel off|r  the community channel\n|cff69ccf0/wooty net on|r, |cff69ccf0/wooty net off|r  background sharing with other Wooty players (hidden channel)\n|cff69ccf0/wooty share on|r, |cff69ccf0/wooty share off|r  your numbers on the mage leaderboard\n|cff69ccf0/wooty block <name>, reason|r, |cff69ccf0/wooty unblock <name>|r  the block list (|cff69ccf0/wooty block|r alone lists it)\n|cff69ccf0/wooty test <message>|r  check whether a chat line would get an invite (your own words and ignored words: Settings > Targeting)\n|cff69ccf0/wp|r  a shortcut for /wooty; works unless another add-on also uses /wp")
+        "|cff69ccf0/wooty|r  settings\n|cff69ccf0/wooty open|r, |cff69ccf0/wooty close|r  open or close the shop\n|cff69ccf0/wooty show|r, |cff69ccf0/wooty hide|r, |cff69ccf0/wooty reset|r  the bar\n|cff69ccf0/wooty minimap|r  show or hide the minimap button\n|cff69ccf0/wooty stats|r  earnings report\n|cff69ccf0/wooty cities|r  buyers and Wooty mages in each city\n|cff69ccf0/wooty board|r  mage leaderboard\n|cff69ccf0/wooty tour|r  the step-by-step tour of the settings\n|cff69ccf0/wooty new|r  what's new in this version\n|cff69ccf0/wooty channel on|r, |cff69ccf0/wooty channel off|r  the community channel\n|cff69ccf0/wooty net on|r, |cff69ccf0/wooty net off|r  background sharing with other Wooty players (hidden channel)\n|cff69ccf0/wooty share on|r, |cff69ccf0/wooty share off|r  your numbers on the mage leaderboard\n|cff69ccf0/wooty block <name>, reason|r, |cff69ccf0/wooty unblock <name>|r  the block list (|cff69ccf0/wooty block|r alone lists it)\n|cff69ccf0/wooty test <message>|r  check whether a chat line would get an invite (your own words and ignored words: Settings > Targeting)\n|cff69ccf0/wp|r  a shortcut for /wooty; works unless another add-on also uses /wp")
     finish(page)
 end
 
