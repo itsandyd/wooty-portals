@@ -943,7 +943,8 @@ function Match.Parse(message, close)
             -- weak aliases need a marker unless the message is just the city
             if not entry.weak or role or #words <= 2 then
                 mentions[#mentions + 1] = { key = entry.key, place = entry.place, role = role, soft = soft,
-                                            portAt = portAt, joined = JOINER[skipBack(words, i)] }
+                                            portAt = portAt, joined = JOINER[skipBack(words, i)],
+                                            custom = entry.custom, first = i, last = last }
             end
             i = last + 1
         else
@@ -961,13 +962,13 @@ function Match.Parse(message, close)
                     -- ("port organized ..."), and never judged an unknown place ("wtb port asap")
                     local name = near(word, SPELLINGS, true)
                     if name and CITY_OF[name] then
-                        mentions[#mentions + 1] = { key = CITY_OF[name], role = "dest", soft = true,
+                        mentions[#mentions + 1] = { key = CITY_OF[name], role = "dest", soft = true, first = i, last = i,
                                                     portAt = SERVICE[words[i - 1]] and i - 1 or nil }
                     end
                 else
                     local city = nearCity(word)
                     if city then
-                        mentions[#mentions + 1] = { key = city, role = "dest", portAt = at - 1 }
+                        mentions[#mentions + 1] = { key = city, role = "dest", portAt = at - 1, first = i, last = i }
                     elseif not result.unknownDest and not near(word, GENERIC_WORDS)
                             and (not after or TO[after] or JOINER[after] or STRONG_INTENT[after]
                             or SOFT_INTENT[after] or after:match("^%d")) then
@@ -1020,6 +1021,7 @@ function Match.Parse(message, close)
             end
         end
     end
+    result.mentions, result.placeWords = mentions, words -- for Match.OrderCity
     local bare = bareCity(words)
     result.bare = bare ~= nil and not result.origin -- "uc to" says where they are
     if close and result.bare and not result.dest then
@@ -1069,6 +1071,16 @@ local ITEM_LEVEL = set { 15, 25, 35, 45, 55, 65 } -- conjured food and water's i
 -- "wtb 55 mage water"): only the top two item levels, which no one counts in
 local LEVEL_BEFORE = set { 45, 55 }
 local LEVEL_FILLER = set { "mage", "conjured" } -- words that may sit between that number and the item
+local ORDER_WORDS = {} -- a city name of your own made of these isn't a place in an order (Match.OrderCity)
+for _, group in ipairs({ ITEM, BUY, STACK_WORD, NUMBER_WORD, PRICE_UNIT, LEVEL_WORD, LEVEL_FILLER, ASK, PLEASE, NEGATE_SKIP,
+                         set { "sweet", "cinnamon", "roll", "rolls", "mages", "silv", "each", "ea", "per", "half", "full", "whole", "single", "double",
+                               "silvers", "golds", "coppers", "of",
+                               "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+                               "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty",
+                               "sixty", "seventy", "eighty", "ninety", "hundred", "couple", "few", "dozen", -- and the conjured waters' names
+                               "fresh", "purified", "spring", "mineral", "sparkling", "crystal" } }) do
+    for word in pairs(group) do ORDER_WORDS[word] = true end
+end
 local ORDER_MAX = 6 -- stacks in one trade window
 local ITEM_HINT = { "water", "drink", "food", "bread", "muffin", "rye", "pumpernickel", "sourdough", "roll" }
 
@@ -1329,6 +1341,138 @@ function Match.ParseOrder(message, loose)
         order.levels = own
     end
     return Match.FinishOrder(order)
+end
+
+-- Whether players of this faction can be in a city on this client
+local function canBeIn(key, faction)
+    local city = ns.CityByKey[key]
+    return not city.later and (city.faction == "Both" or city.faction == faction)
+end
+
+-- A name that is also an ordinary word: "if", "og", "some darn water", "50 silv"
+local function ambiguous(word)
+    local entry = ALIASES[word]
+    return entry and not entry.place and (entry.weak or word == "darn" or word == "silv") or false
+end
+
+-- "2stacks", "50s", "1g50s", "mage": a count, a price or a word of the order
+local function orderWord(word)
+    for letters in word:gmatch("%a+") do
+        if not ORDER_WORDS[letters] then return false end
+    end
+    return true
+end
+
+-- A town or zone Wooty knows, spelt as one word: "razorhill"
+local function squeezedPlace(word)
+    for _, names in ipairs({ pickupTowns, originNames }) do
+        for name, place in pairs(names) do
+            if not ns.CityByKey[place] and name:gsub(" ", "") == word then return true end
+        end
+    end
+end
+
+-- Whether a line offers a choice or a way: "org or ...", "org / ...", "org bank
+-- -> ...". Between words of the order it doesn't: "food or water", "45/55".
+-- Nor beside these: "55 or higher", "pst or whisper me", "now or later".
+local OR_WORDS = set { "higher", "lower", "above", "below", "better", "best", "less", "fewer", "so", "all", "max", "both",
+                       "either", "pst", "whisper", "whisp", "w", "pm", "msg", "inv", "invite", "trade", "mail", "me", "now",
+                       "later", "today", "tonight", "soon", "cheap", "cheaper", "free", "tip", "tips" }
+local function choiceOrRoute(text)
+    if text:find("<%s*[%-=]") or text:find("\226[\134\135]") then return true end -- "<-", and arrow characters
+    local words = {}
+    for _, word in ipairs((tokenize(visibleText(text):gsub("[/\\]", " or ")))) do
+        if word ~= "?" then words[#words + 1] = word end
+    end
+    for i, word in ipairs(words) do
+        if word == ">" or word == "to" or word == "or"
+            and not (words[i - 1] and words[i + 1] and (orderWord(words[i - 1]) or OR_WORDS[words[i - 1]])
+                and (orderWord(words[i + 1]) or OR_WORDS[words[i + 1]])) then
+            return true
+        end
+    end
+    return false
+end
+
+-- A city name of your own that is all order words, counts or prices ("mage",
+-- "x2"): never a place in an order
+local function ordinaryName(mention, words)
+    if not mention.custom then return false end
+    for i = mention.first, mention.last do
+        if not orderWord(words[i]) then return false end
+    end
+    return true
+end
+
+-- Whether every city in the line is only such a name; towns no portal goes to
+-- don't matter.
+function Match.OnlyOrdinaryNames(parsed)
+    local found = false
+    for _, mention in ipairs(parsed.mentions) do
+        if ordinaryName(mention, parsed.placeWords) then
+            found = true
+        elseif not mention.place then
+            return false
+        end
+    end
+    return found
+end
+
+-- Whether an order names a city it isn't said from, clearly or not: "wtb water
+-- uc or org", "sw or if" in Stormwind. isHere(key): the city you're in.
+function Match.OtherCity(parsed, faction, isHere)
+    local words, named = parsed.placeWords, {}
+    for _, mention in ipairs(parsed.mentions) do
+        local ordinary = ordinaryName(mention, words)
+        for i = mention.first, mention.last do named[i] = ordinary or mention.last > mention.first end
+        if not ordinary and ns.CityByKey[mention.key] and not isHere(mention.key)
+            and (mention.role == "dest" or mention.last > mention.first or not ambiguous(words[mention.first])) then
+            return true
+        end
+    end
+    for i, word in ipairs(words) do
+        local entry = not named[i] and ambiguous(word) and ALIASES[word]
+        if entry and canBeIn(entry.key, faction) and not isHere(entry.key) then return true end
+    end
+    return false
+end
+
+-- The one city a food or water order names ("wtb mage water org"), or nil
+-- (2.7.1): a water buyer goes nowhere, so it's where they are. Only for a line
+-- Match.ParseOrder reads as an order, and only a clear one. Anything else
+-- reads as it did in 2.7.0: a portal word, a place already said ("in org"), a
+-- direction ("to org"), a second city or place ("org or ..."), or an ambiguous name of a city
+-- your faction can be in (Alliance: "sw or if", "sw if you can"; for Horde "if"
+-- is only a word, so it's ignored).
+function Match.OrderCity(parsed, faction, text)
+    if parsed.service or parsed.origin then return nil end
+    local words, key, named, own = parsed.placeWords, nil, {}, {}
+    for _, mention in ipairs(parsed.mentions) do
+        local ordinary = ordinaryName(mention, words)
+        for i = mention.first, mention.last do
+            named[i] = mention.last > mention.first -- "thunder bluff": not the ambiguous "thunder"
+        end
+        if not ordinary and (mention.last > mention.first or not ambiguous(words[mention.first])) then
+            if mention.place or mention.role or (key and key ~= mention.key) then return nil end
+            key = mention.key
+            for i = mention.first, mention.last do own[i] = true end
+        end
+    end
+    if not key or not canBeIn(key, faction) or choiceOrRoute(text) then return nil end
+    for i, word in ipairs(words) do
+        if not named[i] and ambiguous(word) and canBeIn(ALIASES[word].key, faction) then return nil end
+        -- a second place Parse leaves out: "org or bb", "org / un goro", "org or razor hill"
+        local joined, phrase = words[i + 1] and ALIASES[word .. words[i + 1]], word
+        if joined and joined.place or squeezedPlace(word) then return nil end
+        for n = i, math.min(i + 3, #words) do
+            if n > i then phrase = phrase .. " " .. words[n] end
+            local place, part = knownOrigin(phrase), false
+            for k = i, n do part = part or own[k] end
+            -- "theramore isle" is the city's own name; "swamp of sorrows" isn't, whatever you call "swamp"
+            if place and not ns.CityByKey[place] and not (part and place:find(key, 1, true) == 1) then return nil end
+        end
+    end
+    return key
 end
 
 -- The level an order asks for one kind at, or nil: its own ("45 food and 55

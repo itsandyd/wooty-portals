@@ -612,12 +612,13 @@ local function buildTargeting(page)
         local lines = {}
         for _, src in ipairs({ "TRADE", "GENERAL", "WHISPER" }) do
             local parsed = ns.Match.Parse(message)
-            local invite, _, reason = ns.Match.Decide(parsed, src, {
+            local invite, _, reason, isRequest = ns.Match.Decide(parsed, src, {
                 db = db, myCity = ns.MyCity(), destEnabled = ns.DestEnabled, sender = "Test", message = message,
             })
+            local place = not isRequest and ns.Shop.OrderPlace(parsed, message, src == "WHISPER") -- a water buyer's city is where they are
             lines[#lines + 1] = string.format("%s: %s|r   |cff9d9d9ddestination: %s, they are in: %s|r", src,
-                invite and "|cff40ff40invite" or ("|cffff8040skip, " .. reason), parsed.dest or "not given",
-                parsed.origin or "not said")
+                invite and "|cff40ff40invite" or ("|cffff8040skip, " .. reason), not place and parsed.dest or "not given",
+                place or parsed.origin or "not said")
         end
         result:SetText(table.concat(lines, "\n"))
         reflow(page)
@@ -650,6 +651,9 @@ local MESSAGES = {
     { "farewell", "After they go through the portal" },
     { "unpaid", "After they go through the portal without tipping (off by default)" },
 }
+
+-- a second text under these two, for a sale of only food or water (2.7.1)
+local GOODS_TEXT = { tip = "tipGoods", recruit = "recruitGoods" }
 
 local function buildMessages(page)
     local db = ns.db
@@ -819,6 +823,10 @@ local function buildMessages(page)
             choice(page, "", VIA, db.via, entry[1], 0.38, 64)
         end
         messageField(page, entry[1])
+        if GOODS_TEXT[entry[1]] then
+            note(page, "The same, when they only bought food or water:", true)
+            messageField(page, GOODS_TEXT[entry[1]])
+        end
     end
     check(page, "Block players who go through without tipping", db, "autoBlockNonTippers", 1,
         "Off unless you tick it. A few seconds after someone goes through your portal without a tip, they go on your block list (Targeting) and aren't invited again. They aren't told. Food and water orders, players you invited by hand, friends, guildmates and Finder calls are left alone. If they tip you later, the block is lifted. /wooty unblock <name> undoes it.")

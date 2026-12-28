@@ -415,7 +415,8 @@ function busyLine.invitedRecently(history)
 end
 
 function Shop.CountNoShow(ticket)
-    if ticket.paid == 0 and not ticket.travelled and not ticket.manual and not (ticket.forOrder and ticket.joined) then
+    if ticket.paid == 0 and not ticket.travelled and not ticket.manual and not (ticket.forOrder and ticket.joined
+        and not ticket.named) then -- named: 2.7.0 counted them
         ns.Stats.Funnel("noshow")
         -- AFK protection counts only customers who came and got nothing. An
         -- invite nobody took, or someone who stayed in another city, says
@@ -702,10 +703,12 @@ function Shop.RoomFor(seats)
     return true
 end
 
--- Room to invite this ticket again: a water buyer (no portal asked) needs no runes.
+-- Room to invite this ticket again: a water buyer (no portal asked) needs no
+-- runes. One who named a city since does (ticket.named): 2.7.0 took it for a
+-- destination, and its invites stay timed as they were.
 local function roomForTicket(ticket)
     local room, code, says = Shop.RoomFor()
-    if not room and code == "norunes" and ticket.forOrder and not ticket.dest then
+    if not room and code == "norunes" and ticket.forOrder and not ticket.dest and not ticket.named then
         return true
     end
     return room, code, says
@@ -755,7 +758,8 @@ local function invite(entry, again)
         busyLine.sentTo[peerKey(address)] = { at = GetTime() } -- a new ticket: its first "already in a group" shows
         ns.busyClosed[key] = nil -- an ordinary invite now: the usual cooldowns again
         Shop.NewTicket(entry.name, { fullName = entry.fullName, class = entry.class, dest = entry.dest,
-                                     src = entry.src, message = entry.message, order = entry.order,
+                                     src = entry.src, message = entry.message, order = entry.order, forOrder = entry.forOrder,
+                                     named = entry.named,
                                      whispered = entry.whispered })
         ns.tickets[entry.name].invites = 1
         if entry.queued then entry.movedTo = ns.tickets[entry.name] end
@@ -917,7 +921,8 @@ local function enqueue(from)
         return nil
     end
     local entry = { name = from.name, fullName = from.fullName, class = from.class, dest = from.dest, src = from.src,
-                    message = from.message, created = time(), paid = 0, joined = false, queued = true,
+                    message = from.message, created = time(), paid = 0, joined = false, queued = true, forOrder = from.forOrder,
+                    named = from.named,
                     order = ns.orders[from.name] and ns.orders[from.name].order } -- their order row comes along
     if entry.order then ns.orders[from.name].movedTo = entry end
     ns.orders[from.name] = nil
@@ -1995,6 +2000,76 @@ local function orderElsewhere(origin, name, text)
     return code == "origin"
 end
 
+-- One local for the helpers below, as this file is near Lua's limit of 200.
+local waterBuyer = {}
+
+-- Whether you're in this city or town now, by any way the game tells.
+function Shop.InCity(city)
+    local town = ns.MageCalls and ns.MageCalls.PickupTown(true) or ""
+    return city == ns.MyCity() or town:find(city, 1, true) == 1 -- "Theramore", in Theramore Isle
+        or ns.MageCalls and ns.MageCalls.AtDestination(city, town) or false
+end
+
+-- Where a food or water order's buyer is when they only name a city ("wtb mage
+-- water org", 2.7.1), or nil. loose: as Match.ParseOrder's.
+function Shop.OrderPlace(parsed, text, loose)
+    local city = ns.db.orders and ns.Match.OrderCity(parsed, UnitFactionGroup("player"), text)
+    return city and ns.Match.ParseOrder(text, loose) and city or nil
+end
+
+-- Where an order's buyer says they are, for orderElsewhere; nil when it's here
+-- or they didn't say.
+function waterBuyer.origin(parsed, text)
+    local place = Shop.OrderPlace(parsed, text, true)
+    if place then return not Shop.InCity(place) and place or nil end
+    return parsed.origin
+end
+
+-- Your always-invite phrase in a line; the group's own chat never counts (Match.Decide)
+function waterBuyer.always(text, src)
+    return (src == "WHISPER" or not closeChat(src)) and ns.Match.ListIn(ns.db.alwaysPhrases, text)
+end
+
+-- Whether a portal request is really a water order from the city you're both in
+-- ("wtb water uc" whispered in Undercity): invited all the same, for water.
+function Shop.WaterHere(parsed, text, src)
+    local place = not parsed.service and not waterBuyer.always(text, src) and Shop.OrderPlace(parsed, text, true)
+    return place and Shop.InCity(place) or nil
+end
+
+-- Buyers who asked for a portal, for the session: a portal word, or a portal
+-- request that isn't itself just a food or water order ("inv for water pls";
+-- "wtb water uc" in Undercity; "wtb water 50 silv"). A food and water buyer who
+-- did, at any time, gets the portal messages after their tip, as before 2.7.1
+-- (completeTrade).
+waterBuyer.asked = {} -- [history key] = true
+function Shop.AskedPortal(entry)
+    return entry and waterBuyer.asked[historyKey(entry.fullName or entry.name)] or false
+end
+function Shop.NoteAsk(history, src, name, text, parsed, isRequest)
+    local asks = parsed.service or isRequest and waterBuyer.always(text, src)
+    if not asks then
+        local plain, prices = text, 0 -- "50 silv", "a few silv": silver, not Silvermoon; but "silv pls" and "to silv" are
+        local low = text:lower()
+        if not (parsed.bare and not low:find("%d") and not low:find("%f[%a]a%s+silv")) and not low:find("%f[%a]to%s+silv%f[%A]") then
+            plain, prices = text:gsub("%f[%a][Ss][Ii][Ll][Vv]%f[%A]", "silver")
+        end
+        if prices > 0 then
+            parsed = ns.Match.Parse(plain, closeChat(src))
+            isRequest = select(4, ns.Match.Decide(parsed, src, environment(name, plain)))
+        end
+        asks = isRequest
+        local order = asks and ns.Match.ParseOrder(plain, true)
+        if order then -- another city than here: "wtb water uc or org pls"
+            asks = ns.Match.OtherCity(parsed, UnitFactionGroup("player"), Shop.InCity)
+        elseif asks and parsed.dest and not parsed.invite then -- "is 50s ok?", with "50s" as your name for a city
+            asks = not ns.Match.OnlyOrdinaryNames(parsed)
+        end
+    end
+    if asks then waterBuyer.asked[history] = true end
+    return asks
+end
+
 -- Settings, "Invite food and water buyers": someone who orders food or water
 -- without asking for a portal is invited as a portal buyer would be, with the
 -- same skipped classes, cooldown and room (runes aside: water needs none). No
@@ -2033,6 +2108,61 @@ local function inviteForOrder(name, sender, class, src, text, order, mage, origi
     return ticket
 end
 
+-- For /wooty test: what an order in this chat gets when nobody is invited for
+-- it; true after it when Wooty doesn't read that chat.
+function waterBuyer.rowWords(src)
+    if not ns.db.channels[src] then
+        return "Wooty isn't listening to that chat (Settings > Targeting), so nothing happens.", true
+    end
+    local rows = 0
+    for _ in pairs(ns.orders) do rows = rows + 1 end
+    return rows < ORDERS_MAX and "an order row, no invite." or "no invite, and no order row, as you have " .. rows .. " already."
+end
+
+-- For /wooty test: whether "Invite food and water buyers" would invite this
+-- order (not a portal request), and the words that say so.
+function waterBuyer.fate(src, origin, message, class, mage, order)
+    local row, unread = waterBuyer.rowWords(src)
+    if unread then
+        return false, " " .. row
+    elseif not ns.db.inviteOrders then
+        return false, ""
+    elseif orderElsewhere(origin, "Test", message) then
+        return false, " They're in " .. origin .. ", not here: " .. row
+    elseif class and ns.db.skipClasses[class] and mage ~= "buyer" then
+        return false, " You skip that class: " .. row
+    elseif orderOutOfReach("A buyer", order) then
+        return false, " You can't make that level yet: " .. row
+    end
+    local room, code, says = Shop.RoomFor(0)
+    if not room and code ~= "norunes" or ns.queue[1] then
+        return false, " Right now " .. (ns.queue[1] and "others are waiting" or says) .. ": " .. row
+    end
+    return true, " Food and water buyers are invited while there's room."
+end
+
+-- For /wooty test: whether the line gets an invite, why, the order in it, the
+-- city an order's buyer is in, and what becomes of an order.
+function waterBuyer.verdict(parsed, message, src, class, level)
+    local invite, code, reason, isRequest = ns.Match.Decide(parsed, src, environment("Test", message, class, level))
+    local mage = ns.Match.MageVerdict(parsed, src, class, level)
+    local order = readOrder(message, src, isRequest, code, class, mage)
+    if not order then return invite, reason, nil, nil, "" end
+    local place = (not isRequest or Shop.WaterHere(parsed, message, src)) and Shop.OrderPlace(parsed, message, true) or nil
+    if not isRequest then
+        local invited, what = waterBuyer.fate(src, waterBuyer.origin(parsed, message), message, class, mage, order)
+        return invited, invited and "a food and water order" or reason, order, place, what
+    elseif not place then
+        return invite, reason, order, nil, ""
+    end
+    -- "wtb water uc" whispered in Undercity: 2.7.0's decision, for water
+    local row, unread = waterBuyer.rowWords(src)
+    if invite and not unread and not (class and ns.db.skipClasses[class] and mage ~= "buyer") then
+        return true, reason, order, place, " Invited for it while there's room and you have runes."
+    end
+    return false, "a food and water order from your own city", order, place, " From your own city: " .. row
+end
+
 -- Runs a message through the matcher without inviting anyone: /wp test <text>.
 -- With a player targeted, as if they had said it (their class and level).
 function Shop.Explain(message, src)
@@ -2046,13 +2176,13 @@ function Shop.Explain(message, src)
             (class or "unknown class"):lower())
     end
     local parsed = ns.Match.Parse(message, closeChat(src))
-    local invite, code, reason, isRequest = ns.Match.Decide(parsed, src, environment("Test", message, class, level))
+    local invite, reason, order, place, what = waterBuyer.verdict(parsed, message, src, class, level)
+    if what ~= "" and not shopIntake() then what = what .. " Your shop is closed now, so that's for when it's open." end
     ns.Print(string.format("As %s%s: %s (%s). Destination: %s. They are in: %s.", src, as,
-        invite and "|cff40ff40would invite|r" or "|cffff8040would skip|r", reason, parsed.dest or "not given",
-        parsed.origin or "not said"))
-    local order = readOrder(message, src, isRequest, code, class, ns.Match.MageVerdict(parsed, src, class, level))
+        invite and "|cff40ff40would invite|r" or "|cffff8040would skip|r", reason, not place and parsed.dest or "not given",
+        place or parsed.origin or "not said"))
     if order then
-        ns.Print("As " .. src .. ": an order for " .. Shop.OrderText(order) .. ".")
+        ns.Print("As " .. src .. ": an order for " .. Shop.OrderText(order) .. "." .. what)
     end
     -- your keywords (1.2.0): say which are in the line, and whether they decided it
     local mine = ns.Match.CustomWordsIn(message)
@@ -2065,7 +2195,7 @@ function Shop.Explain(message, src)
         ns.db.alwaysPhrases = ""
         ns.Match.SetCustom(nil)
         local fine, without = pcall(function()
-            return (ns.Match.Decide(ns.Match.Parse(message, closeChat(src)), src, environment("Test", message, class, level)))
+            return (waterBuyer.verdict(ns.Match.Parse(message, closeChat(src)), message, src, class, level))
         end)
         ns.db.alwaysPhrases = phrases -- put back whatever happened
         ns.Match.SetCustom(ns.db)
@@ -2119,7 +2249,8 @@ function busyLine.askedAgain(ticket, parsed, src, name, sender, text, guid)
     if allow or code == "unknown_origin" then
         return true
     end
-    local order = ticket.forOrder and ns.db.inviteOrders and readOrder(text, src, false, code, class, mage)
+    local order = ticket.forOrder and not ticket.named and ns.db.inviteOrders
+        and readOrder(text, src, false, code, class, mage)
     return order and not orderOutOfReach(name, mergeOrder(ticket.order, order)) or false
 end
 
@@ -2158,7 +2289,10 @@ function Shop.OnChat(event, text, sender, ...)
     if src == "WHISPER" and landingWhisper(key, text) then return end
     local close = closeChat(src)
     local parsed = ns.Match.Parse(text, close)
-    if parsed.pickupOnly then return end
+    if parsed.pickupOnly then -- a ride or portal wanted: not this shop's, but not only water either
+        if ticket or ns.db.channels[src] then waterBuyer.asked[history] = true end
+        return
+    end
 
     -- A customer we already have, or one on the waiting list: let a follow-up
     -- message set the destination, or order food and water (in any chat).
@@ -2169,10 +2303,17 @@ function Shop.OnChat(event, text, sender, ...)
         -- A hand invite starts without a known purchase. Preserve the buyer's
         -- request before a cast for someone else can suggest a destination.
         local wantedDest = parsed.dest and ns.DestEnabled(parsed.dest) and (parsed.destExplicit or not parsed.origin)
-        if (ticket.manual or ticket.forOrder) and (wantedDest or parsed.service) then
-            if wantedDest or ns.Match.Decide(parsed, src, environment(name, text)) then
-                ticket.portalRequested, ticket.forOrder = true, nil
-            end
+        local allow, _, _, isRequest = ns.Match.Decide(parsed, src, environment(name, text))
+        -- a water buyer's "wtb water uc", from here or in public, is where they are, not a portal
+        -- to there (2.7.1); from a portal customer it's a new destination, as before
+        local place = wantedDest and (ticket.forOrder or ticket.manual and not ticket.portalRequested)
+            and not waterBuyer.always(text, src) and Shop.OrderPlace(parsed, text, true)
+        if place and (Shop.InCity(place) or not (close or src == "SAY") and not isRequest) then
+            wantedDest, ticket.named = false, true -- its invites go on as 2.7.0's did (roomForTicket)
+        end
+        Shop.NoteAsk(history, src, name, text, parsed, isRequest)
+        if (ticket.manual or ticket.forOrder) and (wantedDest or parsed.service and (allow or ticket.named)) then
+            ticket.portalRequested, ticket.forOrder = true, nil
         end
         if wantedDest then
             if not ticket.call and ticket.dest ~= parsed.dest then
@@ -2233,6 +2374,7 @@ function Shop.OnChat(event, text, sender, ...)
     local level = class == "MAGE" and Shop.LevelOf(sender) or nil
     local mage = ns.Match.MageVerdict(parsed, src, class, level)
     local allow, code, reason, isRequest = ns.Match.Decide(parsed, src, environment(name, text, class, level))
+    local asks = Shop.NoteAsk(history, src, name, text, parsed, isRequest)
     if code == "unknown_origin" and not member then
         if whereHere[name] then
             allow, code, reason = true, "invite", "invite" -- their /who put them here
@@ -2252,14 +2394,16 @@ function Shop.OnChat(event, text, sender, ...)
         end
         -- no portal wanted, but maybe food or water
         local order = not Shop.IsBlocked(name) and readOrder(text, src, false, code, class, mage)
-        if order and not inviteForOrder(name, sender, class, src, text, order, mage, parsed.origin) then
+        if order and not inviteForOrder(name, sender, class, src, text, order, mage, waterBuyer.origin(parsed, text)) then
             orderRow(name, sender, class, src, text, order)
         end
         return
     end
 
     -- buyer: a mage under 40, whom the class tick doesn't skip (here or in Shop.OnPartyInvite)
-    local entry = { name = name, fullName = sender, class = class, dest = parsed.dest, src = src, message = text,
+    local waterHere = isRequest and readOrder(text, src, true, code, class, mage) and Shop.WaterHere(parsed, text, src) or nil
+    local entry = { name = name, fullName = sender, class = class, dest = not waterHere and parsed.dest or nil,
+                    forOrder = waterHere, named = waterHere, src = src, message = text,
                     at = time(), buyer = mage == "buyer" or nil }
     if allow and not member then -- a request the matcher would invite, should they invite you next (Shop.OnPartyInvite)
         ns.recentAsk[history] = entry
@@ -2323,10 +2467,11 @@ function Shop.OnChat(event, text, sender, ...)
     if member then -- on the bar now, or nothing at all: no invite, waiting list or order row
         if allow then
             notMine[key] = nil
-            local ticket = Shop.NewTicket(name, { fullName = sender, class = class, dest = parsed.dest, src = src,
-                                                  message = text, manual = true, portalRequested = true }) -- counted as a hand invite
+            local ticket = Shop.NewTicket(name, { fullName = sender, class = class, dest = entry.dest, src = src,
+                                                  message = text, manual = true, portalRequested = not waterHere, forOrder = waterHere,
+                                                  named = waterHere }) -- counted as a hand invite
             ticket.unit = unit
-            ns.Print(name .. " is in your group and wants " .. (parsed.dest or "a portal") .. ". Added to the bar.")
+            ns.Print(name .. " is in your group and wants " .. (waterHere and "food or water" or parsed.dest or "a portal") .. ". Added to the bar.")
             onJoined(ticket, unit)
             if order then
                 takeOrder(ticket, order, src)
@@ -2348,7 +2493,7 @@ function Shop.OnChat(event, text, sender, ...)
         end
     elseif waiting then
         if src == "WHISPER" and ns.db.send.queued then -- nothing to people who asked in public
-            pcall(tell, name, sender, ns.Format(ns.db.messages.queued, { name = name, destination = parsed.dest }))
+            pcall(tell, name, sender, ns.Format(ns.db.messages.queued, { name = name, destination = entry.dest }))
         end
         if order then
             takeOrder(waiting, order, src)
@@ -2778,7 +2923,9 @@ function Shop.OnRoster()
             -- so a portal you cast doesn't become theirs (1.1.9 review)
             local waterOnly = ns.orders[name] and not (waiting and waiting.dest) or nil
             ticket = Shop.NewTicket(name, { fullName = address, class = class, src = "MANUAL", manual = true, dest = waiting and waiting.dest,
-                                            forOrder = waterOnly, portalRequested = waiting and true or nil })
+                                            forOrder = waterOnly or waiting and waiting.forOrder,
+                                            portalRequested = waiting and not waiting.forOrder or nil,
+                                            named = waiting and waiting.named })
         end
         if ticket then
             ticket.unit = unit
@@ -3223,9 +3370,10 @@ local function completeTrade(current)
         end
         if ns.db.send.tip then
             local values = { destination = ticket and ticket.dest, name = name, tip = ns.Money(money) }
-            local thanked = tell(name, target, ns.Format(ns.db.messages.tip, values), nil, nil, "tip")
+            local goodsText = goodsOnly and not Shop.AskedPortal(latestEntry(current.entry))
+            local thanked = tell(name, target, ns.Format(ns.db.messages[goodsText and "tipGoods" or "tip"], values), nil, nil, "tip")
             if thanked and current.target then
-                ns.Recruit.AfterTip(current.target, values, ticket)
+                ns.Recruit.AfterTip(current.target, values, ticket, goodsText)
             end
         end
         ns.Print(string.format("%s tipped |cffffd100%s|r. Today: |cffffd100%s|r.", name, ns.Money(money),

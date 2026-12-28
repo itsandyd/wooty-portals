@@ -32,8 +32,19 @@ local function historyKey(key)
     return key .. T.UnnamedRealmScope()
 end
 
-local function eligible(target, key)
-    return ns.db and ns.db.send.tip and ns.db.messages.tip ~= "" and ns.db.send.recruit and ns.db.messages.recruit ~= ""
+-- The line for this sale, or nil when it or its thank-you is emptied. A sale
+-- of only food or water has its own two texts (2.7.1).
+local function lineFor(goodsOnly)
+    local messages = ns.db.messages
+    local thanks, line = messages.tip, messages.recruit
+    if goodsOnly then thanks, line = messages.tipGoods, messages.recruitGoods end
+    return thanks ~= "" and line ~= "" and line or nil
+end
+
+-- goodsOnly nil: not known yet (they just joined), so either line will do
+local function eligible(target, key, goodsOnly)
+    return ns.db and ns.db.send.tip and ns.db.send.recruit
+        and (lineFor(goodsOnly) or goodsOnly == nil and lineFor(true))
         -- Older bare records have no recoverable realm. Honor those previous sends.
         and not ns.db.recruited[key] and not ns.db.recruited[historyKey(key)]
         and not ns.Shop.IsBlocked(target) and not T.Known(target)
@@ -111,17 +122,18 @@ T.On("H", function(fields, sender)
     })
 end)
 
-function Recruit.AfterTip(target, values, ticket)
+function Recruit.AfterTip(target, values, ticket, goodsOnly)
+    goodsOnly = goodsOnly == true
     local key = T.Key(target)
-    if not key or not eligible(target, key) then return end
+    if not key or not eligible(target, key, goodsOnly) then return end
     local complete = readParty()
     local peer = members[key]
     if not peer and not complete then return end -- membership still loading, so a handshake could be missed
     local wasOpen = ns.open
     local function deliver()
-        if not eligible(target, key) or ns.ChatLocked() or (wasOpen and not ns.open)
+        if not eligible(target, key, goodsOnly) or ns.ChatLocked() or (wasOpen and not ns.open)
             or (ticket and ns.tickets[ticket.name] ~= ticket) then return end
-        local text = ns.Format(ns.db.messages.recruit, values)
+        local text = ns.Format(lineFor(goodsOnly), values)
         if text == "" then return end
         -- Group size includes the mage. Never route this through raid chat,
         -- even in a two-player raid or with only one visible party unit.

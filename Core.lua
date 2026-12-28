@@ -2,13 +2,20 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.7.0"
+ns.VERSION = "2.7.1"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.7.1",
+        { mage = {
+            text = "Someone who orders food or water and only names a city (\"wtb mage water org\") now gets an order row instead of an invite when you're in another city. Buyers who only wanted food or water get their own thank-you and Wooty line after they tip. If you'd changed or emptied yours, your version is used for them too. Edit both in Settings > Messages.",
+            button = "Messages settings", open = function() ns.Options.Toggle("messages") end,
+          } },
+    },
     {
         version = "2.7.0",
         { mage = {
@@ -436,6 +443,9 @@ local DEFAULTS = {
         inviteNoDest = "Wooty woot! Where are you headed? Tell me your destination and I'll whip up a portal.",
         tip = "Wooty woot! Thanks for the tip, %name%, you're a legend. Come ride again anytime!",
         recruit = "Need a port again? Get Wooty Portals on CurseForge, it finds mages for you.",
+        -- after a sale of only food or water (2.7.1), instead of tip and recruit
+        tipGoods = "Wooty woot! Thanks for the tip, %name%, you're a legend. Enjoy, and come back anytime!",
+        recruitGoods = "Need water or a port again? Get Wooty Portals on CurseForge, it finds mages for you.",
         noTip = "Enjoy your journey and thanks for choosing Wooty Portals. Safe travels!",
         farewell = "Thanks for riding Wooty Portals, safe travels!",
         unpaid = "Hope the trip went well, %name%! If you can spare a few silver for the portal, tips are always appreciated.",
@@ -512,12 +522,31 @@ local function bumpSharedEpoch(older)
     end
 end
 
+-- 2.7.1: food and water sales got their own thank-you and Wooty line. A mage
+-- who changed or emptied the old ones keeps their own words for those sales too.
+-- Runs before the defaults are filled in, on whichever character logs in first.
+local OLD_TIP = "Wooty woot! Thanks for the tip, you're a legend. Come ride again anytime!"
+local OLD_RECRUIT = "Thanks! Need a portal again? /join WootyPortals and ask there."
+local function keepOwnWords(db)
+    local messages = db.messages
+    if type(messages) ~= "table" then return end
+    local tip, recruit = messages.tip, messages.recruit
+    if messages.tipGoods == nil and tip ~= nil and tip ~= DEFAULTS.messages.tip and tip ~= OLD_TIP then
+        messages.tipGoods = tip
+    end
+    if messages.recruitGoods == nil and recruit ~= nil and recruit ~= DEFAULTS.messages.recruit
+        and (recruit ~= OLD_RECRUIT or db.recruitTextMigrated) then -- put back after the move: their choice
+        messages.recruitGoods = recruit
+    end
+end
+
 function ns.InitDB()
     local fresh = type(WootyPortalsDB) ~= "table"
     local older = fresh or WootyPortalsDB.blockedPlayers ~= false
     if fresh then
         WootyPortalsDB = {}
     end
+    keepOwnWords(WootyPortalsDB)
     mergeDefaults(WootyPortalsDB, DEFAULTS)
     ns.db = WootyPortalsDB
     if type(ns.db.newsSeen) ~= "table" then
@@ -561,11 +590,11 @@ function ns.InitDB()
     bumpSharedEpoch(older)
     if not mage then return end -- a customer does not migrate seller settings or prune the sales history
     -- the thank-you now names the tipper; move over anyone still on the old wording
-    if ns.db.messages.tip == "Wooty woot! Thanks for the tip, you're a legend. Come ride again anytime!" then
+    if ns.db.messages.tip == OLD_TIP then
         ns.db.messages.tip = DEFAULTS.messages.tip
     end
     if not ns.db.recruitTextMigrated then
-        if ns.db.messages.recruit == "Thanks! Need a portal again? /join WootyPortals and ask there." then
+        if ns.db.messages.recruit == OLD_RECRUIT then
             ns.db.messages.recruit = DEFAULTS.messages.recruit
         end
         ns.db.recruitTextMigrated = true
