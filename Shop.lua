@@ -169,6 +169,7 @@ function Shop.SetOpen(open)
             for name in pairs(ns.orders) do ns.orders[name] = nil end
         end
         Shop.ClearHeld() -- where? rows go, counted as skipped
+        ns.Pst.Clear()
         ns.recentAsk, ns.invitedBy = {}, nil
         ns.whoLevels = {}
         if not ns.onCall then ns.Print("The portal shop is |cffff4040closed|r.") end
@@ -200,6 +201,7 @@ function Shop.NewTicket(name, fields)
     if held then
         Shop.SettleHeld(held) -- invited another way: their where? row goes
     end
+    ns.Pst.Drop(ticket.fullName or name) -- and so does a short reply's
     -- however they got it, they're no longer waiting, and a food or water order they made comes along
     local waiting, row = Shop.Unqueue(name), ns.orders[name]
     ns.orders[name] = nil
@@ -492,6 +494,9 @@ function Shop.Remove(ticket)
     if ticket.whereOnly then
         Shop.SettleHeld(ticket) -- also forgets a /who still waiting for its answer
         return
+    elseif ticket.pstOnly then
+        ns.Pst.Drop(ticket.fullName)
+        return
     end
     if ticket.joined then
         notMine[peerKey(ticket.fullName or ticket.name)] = "removed"
@@ -507,8 +512,14 @@ function Shop.Remove(ticket)
     Shop.CloseTicket(ticket, "removed")
 end
 
+-- Not on a food and water row, a where? row, a sample row, or a call: that's
+-- for the destination the buyer chose.
+function Shop.CanSetDestination(ticket)
+    return ticket and not (ticket.call or ticket.demo or ticket.orderOnly or ticket.whereOnly) or false
+end
+
 function Shop.SetDestination(ticket, key)
-    if ticket.call or ticket.demo then return end -- this call is for the destination the buyer chose
+    if ticket.call or ticket.demo then return end
     ticket.dest = key
     if key then ticket.portalRequested, ticket.forOrder = true, nil end
     refreshUI()
@@ -750,7 +761,7 @@ local function invite(entry, again)
         if ticket then
             ticket.invites = ticket.invites - 1
         elseif not again then
-            ns.Print("The game didn't send your invite to " .. entry.name .. ", so they aren't on the bar.")
+            ns.Print("The game didn't send your invite to " .. entry.name .. (entry.pstOnly and ". Try again in a moment." or ", so they aren't on the bar."))
         end
         return nil
     end
@@ -759,10 +770,10 @@ local function invite(entry, again)
         ns.busyClosed[key] = nil -- an ordinary invite now: the usual cooldowns again
         Shop.NewTicket(entry.name, { fullName = entry.fullName, class = entry.class, dest = entry.dest,
                                      src = entry.src, message = entry.message, order = entry.order, forOrder = entry.forOrder,
-                                     named = entry.named,
+                                     named = entry.named, pst = entry.pst, portalRequested = entry.pst and entry.portalRequested or nil,
                                      whispered = entry.whispered })
         ns.tickets[entry.name].invites = 1
-        if entry.queued then entry.movedTo = ns.tickets[entry.name] end
+        if entry.queued or entry.pstOnly then entry.movedTo = ns.tickets[entry.name] end
     end
     if not again then
         ns.Stats.Funnel("invited")
@@ -922,7 +933,7 @@ local function enqueue(from)
     end
     local entry = { name = from.name, fullName = from.fullName, class = from.class, dest = from.dest, src = from.src,
                     message = from.message, created = time(), paid = 0, joined = false, queued = true, forOrder = from.forOrder,
-                    named = from.named,
+                    named = from.named, pst = from.pst, portalRequested = from.pst and from.portalRequested or nil,
                     order = ns.orders[from.name] and ns.orders[from.name].order } -- their order row comes along
     if entry.order then ns.orders[from.name].movedTo = entry end
     ns.orders[from.name] = nil
@@ -930,6 +941,7 @@ local function enqueue(from)
     if held then
         Shop.SettleHeld(held) -- on the waiting list another way: their where? row goes, and its /who
     end
+    ns.Pst.Drop(from.fullName or from.name)
     ns.queue[#ns.queue + 1] = entry
     refreshUI()
     return entry
@@ -2215,6 +2227,8 @@ local function senderClass(guid)
     end
 end
 
+Shop.SenderClass = senderClass
+
 -- A visitor asks to spend their own scroll and may offer a tip in a second
 -- whisper. Neither message is a sale. Scope the tip to that visitor and visit.
 local landingVisits = {}
@@ -2280,6 +2294,7 @@ function Shop.OnChat(event, text, sender, ...)
         return
     end
 
+    ns.Pst.Seen(key, guid)
     local ticket = ns.tickets[name] or Shop.Queued(name)
     if ns.onCall and event == "CHAT_MSG_CHANNEL" and #text <= 255 then
         local public = ns.Channel.RequestSource(zoneChannelID, baseName, channelName)
@@ -2306,13 +2321,14 @@ function Shop.OnChat(event, text, sender, ...)
         local allow, _, _, isRequest = ns.Match.Decide(parsed, src, environment(name, text))
         -- a water buyer's "wtb water uc", from here or in public, is where they are, not a portal
         -- to there (2.7.1); from a portal customer it's a new destination, as before
-        local place = wantedDest and (ticket.forOrder or ticket.manual and not ticket.portalRequested)
+        local unsaid = ticket.manual or ticket.pst -- invited without saying what for: by hand, or a short reply (2.8.0)
+        local place = wantedDest and (ticket.forOrder or unsaid and not ticket.portalRequested)
             and not waterBuyer.always(text, src) and Shop.OrderPlace(parsed, text, true)
         if place and (Shop.InCity(place) or not (close or src == "SAY") and not isRequest) then
             wantedDest, ticket.named = false, true -- its invites go on as 2.7.0's did (roomForTicket)
         end
         Shop.NoteAsk(history, src, name, text, parsed, isRequest)
-        if (ticket.manual or ticket.forOrder) and (wantedDest or parsed.service and (allow or ticket.named)) then
+        if (unsaid or ticket.forOrder) and (wantedDest or parsed.service and (allow or ticket.named)) then
             ticket.portalRequested, ticket.forOrder = true, nil
         end
         if wantedDest then
@@ -2327,7 +2343,7 @@ function Shop.OnChat(event, text, sender, ...)
         if not intake then return end
         local order = ns.db.orders and not Shop.IsBlocked(name) and ns.Match.ParseOrder(text, true)
         if order then
-            if ticket.manual and not ticket.portalRequested then
+            if unsaid and not ticket.portalRequested then
                 ticket.forOrder = true
                 ticket.dest, ticket.portal = nil, nil -- a previously open portal was only inferred
             end
@@ -2375,6 +2391,7 @@ function Shop.OnChat(event, text, sender, ...)
     local mage = ns.Match.MageVerdict(parsed, src, class, level)
     local allow, code, reason, isRequest = ns.Match.Decide(parsed, src, environment(name, text, class, level))
     local asks = Shop.NoteAsk(history, src, name, text, parsed, isRequest)
+    if isRequest then ns.Pst.Drop(sender) end -- a real request now: its short reply's row goes
     if code == "unknown_origin" and not member then
         if whereHere[name] then
             allow, code, reason = true, "invite", "invite" -- their /who put them here
@@ -2396,6 +2413,11 @@ function Shop.OnChat(event, text, sender, ...)
         local order = not Shop.IsBlocked(name) and readOrder(text, src, false, code, class, mage)
         if order and not inviteForOrder(name, sender, class, src, text, order, mage, waterBuyer.origin(parsed, text)) then
             orderRow(name, sender, class, src, text, order)
+        end
+        if order then
+            ns.Pst.Drop(sender) -- a real request now
+        elseif src == "WHISPER" then
+            ns.Pst.Hear(name, sender, text, guid)
         end
         return
     end
@@ -2505,6 +2527,66 @@ function Shop.OnChat(event, text, sender, ...)
         ns.Print(name .. " invited you, then asked for a portal. Declined their invite, and "
             .. (ns.tickets[name] and "invited them instead." or Shop.Queued(name) and "they're on the waiting list."
                 or "the game didn't send yours."))
+    end
+end
+
+---------------------------------------------------------------------------
+-- Whether a click on a short reply's row may still reach them, checked at the
+-- click itself: the row is theirs, you're taking customers, and they aren't
+-- blocked, skipped, in your group or in the wait after a no. If not, the row goes.
+---------------------------------------------------------------------------
+function Shop.PstState(entry) -- true, "paused" or "gone"; changes nothing
+    if ns.Pst.rows[peerKey(entry.fullName)] ~= entry then return "gone" end
+    return not shopIntake() and "paused" or (not ns.Pst.Allowed(entry) or findUnit(entry.fullName)) and "gone" or true
+end
+function Shop.PstReady(entry)
+    local state = Shop.PstState(entry)
+    if state == "paused" then
+        ns.Print("Your shop isn't taking new customers right now, so nothing was sent to " .. entry.name .. ".")
+    elseif state == "gone" and ns.Pst.rows[peerKey(entry.fullName)] == entry then
+        ns.Pst.Drop(entry.fullName)
+    end
+    return state == true
+end
+
+-- Whether this is still a customer's, a waiting buyer's or a short reply's own row.
+function Shop.OnBar(entry)
+    return ns.tickets[entry.name] == entry or Shop.Queued(entry.name) == entry
+        or entry.fullName ~= nil and ns.Pst.rows[peerKey(entry.fullName)] == entry
+end
+
+---------------------------------------------------------------------------
+-- The Invite button on a short reply's row (Pst.lua), inside the click: the
+-- usual rules, with every reason said, as you asked for it. With no room or
+-- people waiting they go on the waiting list; if they can't, the row stays.
+---------------------------------------------------------------------------
+function Shop.InvitePst(entry)
+    local address = entry.fullName
+    if not Shop.PstReady(entry) then return end
+    entry.name = rowName(address) -- a namesake may have taken the short name since
+    local room, code, says = Shop.RoomFor(ns.queue[1] and Shop.Pending() or 0)
+    if code == "norunes" then
+        ns.Print("Out of Rune of Portals, so " .. entry.name .. " wasn't invited. Buy more, then click Invite again." .. Shop.RUNES_FREE_HINT)
+        return
+    elseif not room and code ~= "full" then
+        ns.Print(entry.name .. " wasn't invited: " .. says .. ".")
+        return
+    end
+    local waiting = (not room or ns.queue[1]) and enqueue(entry)
+    if not waiting and (not room or ns.queue[1]) then
+        ns.Print(entry.name .. " wasn't invited: " .. (says or "others are waiting before them") .. ", and the waiting list is full.")
+        return
+    end
+    if ns.db.turnInvites and DeclineGroup and invitedByThem(address) then declineInvite() end
+    if not waiting then
+        if invite(entry) then ns.Stats.Activity(entry.name, "WHISPER", entry.message, "invited from the Invite button") end
+        return
+    end
+    entry.movedTo = waiting
+    ns.Stats.Activity(entry.name, "WHISPER", entry.message, "waiting list (Invite button)")
+    if room then Shop.DrainQueue() end -- the free spot goes to whoever is first in line
+    if Shop.Queued(entry.name) and ns.db.send.queued then
+        pcall(tell, entry.name, address, ns.Format(ns.db.messages.queued, { name = entry.name, destination = entry.dest }))
     end
 end
 
@@ -2910,6 +2992,7 @@ function Shop.OnRoster()
     end
     for key, member in pairs(present) do
         local unit, address = member.unit, member.address
+        ns.Pst.Drop(address) -- in your group, however they got there
         local name = rowName(address)
         local ticket = ns.tickets[name]
         if not ticket and otherLeads then
@@ -2924,7 +3007,8 @@ function Shop.OnRoster()
             local waterOnly = ns.orders[name] and not (waiting and waiting.dest) or nil
             ticket = Shop.NewTicket(name, { fullName = address, class = class, src = "MANUAL", manual = true, dest = waiting and waiting.dest,
                                             forOrder = waterOnly or waiting and waiting.forOrder,
-                                            portalRequested = waiting and not waiting.forOrder or nil,
+                                            portalRequested = waiting and not waiting.forOrder
+                                                and (not waiting.pst or waiting.portalRequested) or nil,
                                             named = waiting and waiting.named })
         end
         if ticket then
@@ -3107,6 +3191,7 @@ local function onTick()
     if ns.MageCalls then ns.MageCalls.Tick() end
     Shop.DrainQueue() -- also drops anyone who has waited too long
     Shop.ExpireOrders() -- old food and water order rows; nothing else about orders runs from a timer
+    ns.Pst.Tick() -- short replies' rows
     Shop.ExpireWhere() -- where? rows nobody resolved, and a /who with no answer
     if not next(ns.tickets) then
         return
@@ -3986,7 +4071,10 @@ function Shop.Announce(city, force)
         return false
     end
     local sent = ns.SendChat(Shop.AnnounceText(city, force), ns.db.announceChannel == "SAY" and "SAY" or "YELL")
-    if sent then lastAnnounce[city.key] = now end
+    if sent then
+        lastAnnounce[city.key] = now
+        ns.Pst.Advertised()
+    end
     return sent
 end
 
@@ -4097,6 +4185,7 @@ function Shop.AnnounceSupply(kind)
     local sent = ns.SendChat(text, ns.db.announceChannel == "SAY" and "SAY" or "YELL")
     if sent then
         lastSupply[kind] = now
+        ns.Pst.Advertised()
         if why then ns.Print(why) end
     end
     return sent
@@ -4226,6 +4315,7 @@ function Shop.Advertise(quiet)
     end
     if #posted > 0 then
         lastAd = GetTime()
+        ns.Pst.Advertised()
         ns.Print((quiet and "Repeat advert" or "Advert") .. " posted to " .. table.concat(posted, ", ") .. ".")
     end
     if quiet then
@@ -5109,6 +5199,11 @@ function Shop.HideBusyLine(_, _, message)
 end
 function Shop.OnSystem(message)
     Shop.WhereSystem(message)
+    if next(ns.Pst.rows) and not ns.IsSecret(message) and type(message) == "string" then
+        local pattern = namePattern(ERR_INVITE_PLAYER_S) -- "You have invited X to join your group."
+        local who = pattern and message:match(pattern)
+        if who then ns.Pst.Invited(who:match("|h%[(.-)%]|h") or who) end
+    end
     if not next(ns.tickets) or ns.IsSecret(message) or type(message) ~= "string" then
         return
     end

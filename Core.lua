@@ -2,13 +2,24 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.7.1"
+ns.VERSION = "2.8.0"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.8.0",
+        { mage = {
+            text = "Someone who whispers just \"pst\", \"me pls\" or \"interested\" within 2 minutes of your advert or yell now gets a row on your bar with an Invite button. Nothing is sent to them and nobody is invited until you click. With no room, Invite puts them on the waiting list. The row goes after 3 minutes. It's on for everyone. To turn it off, untick Show a row when someone answers my advert with just \"pst\" in Settings > Targeting.",
+            button = "Targeting settings", open = function() ns.Options.Toggle("targeting") end,
+          } },
+        { mage = {
+            text = "Right-click \"where to?\" on a customer's row to whisper them \"Where to?\". It shows \"sent\" when it went, and won't send again for 10 seconds. Left-click a destination to pick any city you sell from a small menu, instead of stepping through them. Edit the whisper in Settings > Messages.",
+            button = "Messages settings", open = function() ns.Options.Toggle("messages") end,
+          } },
+    },
     {
         version = "2.7.1",
         { mage = {
@@ -422,6 +433,7 @@ local DEFAULTS = {
     portalPrice = 1800, -- suggested starting tip in copper (a Rune of Portals costs about 18s); 0 to not mention one
     adChannels = { GENERAL = true, TRADE = true, LFG = false, DEFENSE = false, YELL = false, SAY = false },
     adStock = true, -- add ticked food and water to the advert
+    pstRows = true, -- a short reply to your advert ("pst", "me pls") gets a row with an Invite button (2.8.0)
     orders = true, -- "wtb 2 stacks water" in chat: a button on their row opens a trade, a second click puts it in
     inviteOrders = false, -- invite someone who orders food or water (no portal) as you would a portal buyer
     adRepeat = false, -- post the advert again on the next key press once adRepeatEvery has passed
@@ -453,6 +465,7 @@ local DEFAULTS = {
         busy = "No worries if you found a mage! If not, leave your group and I'll invite you again.",
         queued = "My party's full right now. You're next in line, I'll invite you as soon as a spot opens.",
         stock = "I also have %stock% if you need any. Pay what you like, just ask!",
+        whereTo = "Where to?", -- a right-click on a row's "where to?" (2.8.0)
         order = "Sure! I have %stock%. I'm in %location%, trade me when you're here.",
         promo = "Add your optional customer message here.",
         ad = "Wooty Portals open in %location%! Portals to %portals%. Tips start at %price%, pay what you like. PST for an invite!",

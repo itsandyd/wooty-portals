@@ -63,6 +63,7 @@ UI.HOVER = COLOR.hover
 -- shade of it with a mid edge (UI.TagColors), so the words stay readable.
 local STATUS = {
     where = { 1, 0.5, 0.25 }, -- where? / asking...
+    replied = { 0.5, 0.9, 0.6 }, -- a short reply to your advert
     waiting = { 0.7, 0.55, 1 }, -- on the waiting list
     order = { 0.95, 0.95, 0.5 }, -- food and water only
     gone = { 0.4, 1, 0.4 },
@@ -548,22 +549,87 @@ end
 ---------------------------------------------------------------------------
 -- Customer rows
 ---------------------------------------------------------------------------
-local function nextDestination(current)
+-- The cities menu (2.8.0): a left-click on a row's destination opens it beside
+-- the row, a click on a city sets it. Plain buttons, so it works in combat.
+local cityMenu
+local function cityMenuButton(index)
+    local b = cityMenu.buttons[index]
+    if not b then
+        b = flatButton(cityMenu, "")
+        b:SetScript("OnClick", function(self)
+            local entry = UI.CityMenuEntry()
+            cityMenu:Hide()
+            if entry and ns.DestEnabled(self.key) then ns.Shop.SetDestination(entry, self.key) end
+        end)
+        cityMenu.buttons[index] = b
+    end
+    return b
+end
+
+-- Whose menu is up, if they're still on the bar: from the waiting list or a
+-- short reply's row, their entry moves on to a ticket.
+function UI.CityMenuEntry()
+    if not (cityMenu and cityMenu:IsShown()) then return nil end
+    local entry = cityMenu.entry
+    while entry.movedTo do entry = entry.movedTo end
+    for _, row in ipairs(rows) do
+        if row.ticket == entry and ns.Shop.CanSetDestination(entry) then return entry end
+    end
+end
+
+local function openCityMenu(row)
+    local entry = row.ticket
+    local again = UI.CityMenuEntry() == entry
+    if cityMenu then cityMenu:Hide() end
+    if again or not ns.Shop.CanSetDestination(entry) then return end
     local keys = {}
     for _, city in ipairs(ns.myPortals or {}) do
-        if ns.DestEnabled(city.key) then
-            keys[#keys + 1] = city.key
-        end
+        if ns.DestEnabled(city.key) then keys[#keys + 1] = city.key end
     end
     if #keys == 0 then
-        return current
+        ns.Print("You have no portals ticked for sale. See Settings > Targeting.")
+        return
+    end
+    if not cityMenu then
+        cityMenu = CreateFrame("Frame", "WootyPortalsCityMenu", UIParent, "BackdropTemplate")
+        cityMenu:SetFrameStrata("DIALOG")
+        cityMenu:SetClampedToScreen(true)
+        cityMenu:EnableMouse(true)
+        skin(cityMenu, COLOR.bg)
+        cityMenu.title = label(cityMenu, "GameFontNormalSmall")
+        cityMenu.title:SetPoint("TOPLEFT", 8, -7)
+        cityMenu.buttons = {}
+        tinsert(UISpecialFrames, "WootyPortalsCityMenu") -- Escape closes it
+        pcall(cityMenu.RegisterEvent, cityMenu, "GLOBAL_MOUSE_DOWN") -- and so does a click elsewhere
+        cityMenu:SetScript("OnEvent", function(self)
+            local at = self.at
+            if self:IsShown() and not self:IsMouseOver() and not (at and at:IsMouseOver()) then self:Hide() end
+        end)
+    end
+    cityMenu.entry, cityMenu.at = entry, row.dest
+    cityMenu.title:SetText(entry.name)
+    local titleW, titleH = measure("GameFontNormalSmall", entry.name)
+    local width, height = titleW, 20
+    for _, key in ipairs(keys) do
+        local w, h = measure(barFont(), key)
+        width, height = math.max(width, w + 14), math.max(height, h + 8)
     end
     for index, key in ipairs(keys) do
-        if key == current then
-            return keys[index % #keys + 1]
-        end
+        local b = cityMenuButton(index)
+        b.key = key
+        b.text:SetText(key)
+        b.text:SetTextColor(unpack(key == entry.dest and COLOR.accent or { 1, 1, 1 }))
+        b:SetSize(width, height)
+        b:ClearAllPoints()
+        b:SetPoint("TOPLEFT", 8, -(titleH + 12 + (index - 1) * (height + 2)))
+        b:Show()
     end
-    return keys[1]
+    for index = #keys + 1, #cityMenu.buttons do cityMenu.buttons[index]:Hide() end
+    cityMenu:SetScale(bar:GetScale())
+    cityMenu:SetSize(width + 16, titleH + 18 + #keys * (height + 2))
+    cityMenu:ClearAllPoints()
+    cityMenu:SetPoint("TOPLEFT", row.dest, "BOTTOMLEFT", 0, 0)
+    cityMenu:Show()
 end
 
 -- A row's tooltip: who they are and where they stand. False with nobody on it.
@@ -586,6 +652,8 @@ local function rowTip(tip, ticket)
         tip:AddLine("Food and water only: they weren't invited", 0.95, 0.95, 0.5, true)
     elseif ticket.whereOnly then
         tip:AddLine("Didn't say where they are, so they weren't invited. Click /who to check.", 1, 0.5, 0.25, true)
+    elseif ticket.pstOnly then
+        tip:AddLine("A short reply to your advert or yell. Click Invite to invite them.", 0.5, 0.9, 0.6, true)
     end
     if ticket.order and ns.db.orders then
         tip:AddLine("Wants " .. ns.Shop.OrderText(ticket.order), 0.95, 0.95, 0.5)
@@ -628,6 +696,35 @@ local function rowTop(index)
     return LIST_TOP + HEAD_H + HEAD_GAP + (index - 1) * (ROW + ROW_GAP)
 end
 
+-- Rows can move between a press and its release (one above expires, say), so a
+-- click counts only for whoever was there when that mouse button went down.
+-- Each button has its own press: a second one can't point the first elsewhere.
+local function watchPress(button, row)
+    button.presses = {}
+    button:SetScript("OnMouseDown", function(self, mouseButton)
+        self.presses[mouseButton or "LeftButton"] = { entry = row.ticket, ask = ns.Pst.AskState(row.ticket) == "send" }
+    end)
+end
+-- Whether it's still them, and whether a right-click could have asked them then.
+-- A click with no press (a gamepad add-on's) has only its own moment to go by.
+local function samePress(button, row, mouseButton)
+    local press = button.presses[mouseButton or "LeftButton"]
+    button.presses[mouseButton or "LeftButton"] = nil
+    if not press then return true, true end
+    local pressed = press.entry
+    while pressed and pressed.movedTo do pressed = pressed.movedTo end
+    return pressed == row.ticket, press.ask
+end
+
+-- The destination tooltip's line for a right-click, from the click's own check; nil where it does nothing.
+local ASK_WHY = { asked = "you just asked them", blocked = "they're on your block list", empty = "your \"Where to?\" whisper is empty",
+                  locked = "the game has locked chat for now", paused = "your shop isn't taking new customers right now", gone = "their row is about to go" }
+local function askLine(ticket)
+    local state, text = ns.Pst.AskState(ticket)
+    if state == "send" then return "Right-click: whisper them \"" .. text .. "\"" end
+    return state and "Right-click: nothing, " .. ASK_WHY[state] or nil
+end
+
 local function createRow(index)
     local row = CreateFrame("Frame", nil, ticketFrame, "BackdropTemplate")
     row:SetSize(WIDTH - LIST_INSET * 2, ROW)
@@ -647,19 +744,45 @@ local function createRow(index)
     dest:SetSize(82, ROW)
     dest.text = label(dest, "GameFontHighlightSmall")
     dest.text:SetAllPoints()
-    dest:SetScript("OnClick", function()
-        if row.ticket and not row.ticket.orderOnly and not row.ticket.whereOnly then
-            ns.Shop.SetDestination(row.ticket, nextDestination(row.ticket.dest))
+    dest:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    watchPress(dest, row)
+    dest:SetScript("OnClick", function(_, mouseButton)
+        local same, could = samePress(dest, row, mouseButton)
+        if not same then
+            return
+        elseif mouseButton ~= "RightButton" then
+            openCityMenu(row)
+        elseif row.ticket then
+            ns.Pst.AskWhere(row.ticket, could)
         end
+        retip(dest)
     end)
     tooltip(dest, function(tip)
-        if row.ticket and row.ticket.call then
-            tip:SetText("The caller requested " .. row.ticket.dest, 1, 1, 1)
-        elseif row.ticket and row.ticket.orderOnly then
+        local ticket = row.ticket
+        if not ticket then
+            return
+        elseif ticket.call then
+            tip:SetText("The caller requested " .. ticket.dest, 1, 1, 1)
+        elseif ticket.orderOnly then
             tip:SetText("Food and water only: they didn't ask for a portal", 1, 1, 1)
+        elseif ticket.whereOnly then
+            tip:SetText("Click /who first: the destination can't be changed on this row", 1, 1, 1)
+        elseif ticket.demo then
+            tip:SetText("A sample row: clicks do nothing here", 1, 1, 1)
         else
-            tip:SetText("Click to change the destination", 1, 1, 1)
+            tip:SetText("Left-click: choose their city", 1, 1, 1)
+            local line = askLine(ticket)
+            if line then tip:AddLine(line, 1, 1, 1, true) end
         end
+        dest.says = askLine(ticket)
+    end)
+    -- while the cursor rests on it: a block, a chat lock or new words change what it says
+    local waited = 0
+    dest:SetScript("OnUpdate", function(self, elapsed)
+        waited = waited + elapsed
+        if waited < 0.25 then return end
+        waited = 0
+        if GameTooltip.IsOwned and GameTooltip:IsOwned(self) and askLine(row.ticket) ~= self.says then retip(self) end
     end)
     dest.text:SetWordWrap(true)
     dest.text:SetNonSpaceWrap(true)
@@ -683,7 +806,9 @@ local function createRow(index)
     remove:SetSize(18, 18)
     remove:SetPoint("RIGHT", -4, 0)
     remove.text:SetTextColor(1, 0.45, 0.45)
-    remove:SetScript("OnClick", function()
+    watchPress(remove, row)
+    remove:SetScript("OnClick", function(_, mouseButton)
+        if not samePress(remove, row, mouseButton) then return end
         local ticket = row.ticket
         if ticket and ticket.demo then
             UI.Demo(false) -- a sample row: just clears the demo, never blocks anyone
@@ -701,11 +826,17 @@ local function createRow(index)
     local fill = flatButton(row, "", true)
     fill:SetSize(FILL_W, 16)
     fill:SetPoint("RIGHT", -25, 0)
-    fill:SetScript("OnClick", function()
-        if row.ticket and row.ticket.demo then
+    watchPress(fill, row)
+    fill:SetScript("OnClick", function(_, mouseButton)
+        if not samePress(fill, row, mouseButton) or fill.invitedAt and GetTime() - fill.invitedAt < 0.4 then
+            return -- or a double-click on Invite: this row may be someone else's by the second one
+        elseif row.ticket and row.ticket.demo then
             return -- a sample row: nothing to do
         elseif row.ticket and row.ticket.whereOnly then
             ns.Shop.WhereWho(row.ticket) -- the click itself sends the /who
+        elseif row.ticket and row.ticket.pstOnly then
+            fill.invitedAt = GetTime()
+            ns.Shop.InvitePst(row.ticket)
         elseif row.ticket then
             ns.Shop.FillOrder(row.ticket)
             retip(fill)
@@ -715,6 +846,11 @@ local function createRow(index)
         if row.ticket and row.ticket.whereOnly then
             tip:SetText("Where are they? (/who)", 1, 1, 1)
             tip:AddLine("Runs /who on them. In your town: invited as usual. Somewhere else: the row goes. No answer: skipped, as without this option.", 0.8, 0.8, 0.8, true)
+            return
+        end
+        if row.ticket and row.ticket.pstOnly then
+            tip:SetText("Invite them", 1, 1, 1)
+            tip:AddLine("With no room they go on the waiting list. The row goes after 3 minutes.", 0.8, 0.8, 0.8, true)
             return
         end
         if not (row.ticket and row.ticket.order) then
@@ -735,7 +871,8 @@ local function createRow(index)
         local ticket = row.ticket
         tip:SetText(ticket and ticket.queued and "Take them off the waiting list"
             or ticket and ticket.orderOnly and "Drop their order"
-            or ticket and ticket.whereOnly and "Drop this request" or "Remove from the party", 1, 1, 1)
+            or ticket and ticket.whereOnly and "Drop this request"
+            or ticket and ticket.pstOnly and "Drop this row" or "Remove from the party", 1, 1, 1)
         tip:AddLine("Shift-click: block them too, so they're never invited again", 0.8, 0.8, 0.8, true)
     end)
 
@@ -753,6 +890,8 @@ local function ticketStatus(ticket)
     local text, kind = "joined", "joined"
     if ticket.whereOnly then
         text, kind = not ticket.demo and ns.Shop.WhoPending(ticket) and "asking..." or "where?", "where"
+    elseif ticket.pstOnly then
+        text, kind = "replied", "replied"
     elseif ticket.queued then
         local _, place = ns.Shop.Queued(ticket.name)
         text, kind = "waiting " .. (place or "?"), "waiting"
@@ -782,7 +921,7 @@ end
 -- (Shop.ActionName gives them no name, so the secure name buttons stay clear).
 local demoRows
 local function realRows()
-    return next(ns.tickets) or ns.queue[1] or next(ns.orders) or next(ns.held)
+    return next(ns.tickets) or ns.queue[1] or next(ns.orders) or next(ns.held) or next(ns.Pst.rows)
 end
 
 function UI.DemoOn()
@@ -839,6 +978,9 @@ local function rowEntries()
         return a.name < b.name
     end)
     for _, entry in ipairs(held) do
+        list[#list + 1] = entry
+    end
+    for _, entry in ipairs(ns.Pst.List()) do -- short replies to your advert (2.8.0)
         list[#list + 1] = entry
     end
     for _, entry in ipairs(demoRows or {}) do
@@ -1889,12 +2031,17 @@ function UI.Refresh()
         end
         -- an orange ! after someone who took earlier portals without a tip (the tooltip says how many)
         setLayoutText(row.name, ticket.name .. (not ticket.demo and ns.Shop.FreeRides(ticket.name, ticket) > 0 and " |cffff8040!|r" or ""))
-        setLayoutText(row.dest.text, ticket.orderOnly and "|cff808080no portal|r" or ticket.dest or "|cffff8040where to?|r")
+        setLayoutText(row.dest.text, ticket.orderOnly and "|cff808080no portal|r" or ticket.dest
+            or ns.Pst.JustAsked(ticket) and "|cff40ff40sent|r" or "|cffff8040where to?|r")
+        retip(row.dest) -- the row may be someone else's now, or ready to be asked again
         -- Orders have their own measured column to the left of the x.
         local order = ns.db.orders and ticket.order
         if ticket.whereOnly then
             row.fill:Show()
             setLayoutText(row.fill.text, "/who")
+        elseif ticket.pstOnly then
+            row.fill:Show()
+            setLayoutText(row.fill.text, "Invite")
         else
             row.fill:SetShown(order and true or false)
             setLayoutText(row.fill.text, order and (ns.Shop.OrderReady(ticket) and "Fill" or ns.Shop.OrderShort(order)) or "")
@@ -1915,6 +2062,7 @@ function UI.Refresh()
         rows[index].ticket = nil
         rows[index]:Hide()
     end
+    if cityMenu and cityMenu:IsShown() and not UI.CityMenuEntry() then cityMenu:Hide() end -- they've gone
     ticketFrame:SetShown(#tickets > 0)
     if heads and heads.clear then heads.clear:SetShown(demoRows ~= nil) end
     UI.AdState()
@@ -1965,6 +2113,7 @@ end
 function UI.ShowBar(show)
     if ns.customerMode then return end
     ns.db.barShown = show and true or false
+    if cityMenu and not show then cityMenu:Hide() end
     if not bar then
         return
     end

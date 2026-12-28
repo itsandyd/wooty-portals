@@ -478,6 +478,10 @@ local function buildTargeting(page)
         check(page, channel[2], db.channels, channel[1], 0.33)
     end
 
+    check(page, "Show a row when someone answers my advert with just \"pst\"", db, "pstRows", 1,
+        "Someone who whispers only \"pst\", \"interested\", \"me pls\" or \"yes\" within 2 minutes of your advert, portal yell or food and water yell gets a row with an Invite button. Nothing is sent to them and nobody is invited until you click. The row goes after 3 minutes. Needs Whispers ticked above.",
+        function() ns.Pst.Tick() end)
+
     heading(page, "Portals I sell")
     local cities = ns.myPortals or {}
     for _, city in ipairs(cities) do
@@ -817,6 +821,8 @@ local function buildMessages(page)
         "The same line goes out at most once every 20 seconds. The food and water offer goes out at most once every 3 minutes. The one-time Wooty message is whispered if anyone else could hear it.")
     note(page,
         "|cff69ccf0%destination%|r where they're going    |cff69ccf0%location%|r where you are    |cff69ccf0%subzone%|r your district    |cff69ccf0%price%|r starting price\n|cff69ccf0%name%|r their name    |cff69ccf0%tip%|r what they tipped    |cff69ccf0%stock%|r your food and water    |cff69ccf0%seconds%|r seconds left on an open portal")
+    note(page, "The whisper when you right-click \"where to?\" on a row. Only a click sends it.", true)
+    messageField(page, "whereTo")
     for _, entry in ipairs(MESSAGES) do
         check(page, entry[2], db.send, entry[1], db.via[entry[1]] and 0.62 or 1)
         if db.via[entry[1]] then -- sent to one customer: party chat or a whisper
