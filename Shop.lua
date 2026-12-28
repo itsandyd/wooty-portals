@@ -2049,6 +2049,26 @@ function Shop.WaterHere(parsed, text, src)
     return place and Shop.InCity(place) or nil
 end
 
+-- A line in the group's chat that only lists food or water and a portal
+-- ("water and a port", "port, 2 stacks water") is read as the same line with a
+-- "pls", which was always taken as asking for both (2.8.1). Any other word
+-- ("no port, just water", "thanks for the port, water?") leaves the line as it is.
+do
+    local LIST = {}
+    for word in ([[port ports portal portals tele teleport tp prt water waters drink drinks food foods bread breads
+        muffin muffins roll rolls sweet cinnamon conjured crystal mage lvl level lv stack stacks x of
+        a an some one two three four five six more another and n plus then also too first both
+        hi hey hello yo yes yeah yep ok okay sure]]):gmatch("%S+") do LIST[word] = true end
+    function waterBuyer.partyLine(text)
+        local shown = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|H.-|h(.-)|h", "%1"):gsub("|r", "") -- item links
+        if shown:find("[\195-\225\227-\244]") then return text end -- letters outside English: not read here
+        for word in shown:lower():gmatch("%a+") do
+            if not LIST[word] then return text end
+        end
+        return ns.Match.Parse(text, true).service and ns.Match.ParseOrder(text, true) and text .. " pls" or text
+    end
+end
+
 -- Buyers who asked for a portal, for the session: a portal word, or a portal
 -- request that isn't itself just a food or water order ("inv for water pls";
 -- "wtb water uc" in Undercity; "wtb water 50 silv"). A food and water buyer who
@@ -2303,6 +2323,8 @@ function Shop.OnChat(event, text, sender, ...)
     if not intake and (not ticket or ticket.src == "CALL" or Shop.IsBlocked(name)) then return end
     if src == "WHISPER" and landingWhisper(key, text) then return end
     local close = closeChat(src)
+    local said = text -- as they typed it, for their row and the log
+    if src == "PARTY" then text = waterBuyer.partyLine(text) end
     local parsed = ns.Match.Parse(text, close)
     if parsed.pickupOnly then -- a ride or portal wanted: not this shop's, but not only water either
         if ticket or ns.db.channels[src] then waterBuyer.asked[history] = true end
@@ -2473,7 +2495,7 @@ function Shop.OnChat(event, text, sender, ...)
     local request = { src = src, o = parsed.origin, d = parsed.dest, r = code, n = name, c = class }
     ns.Stats.Request(request)
     if whereHere[name] then whereHere[name] = "counted" end -- a where? row's request, counted now
-    local activity = ns.Stats.Activity(name, src, text, allow and (member and "added: already in your group" or "invited")
+    local activity = ns.Stats.Activity(name, src, said, allow and (member and "added: already in your group" or "invited")
         or waiting and ("waiting list (" .. reason .. ")") or ("skipped: " .. reason))
     if waiting and behind then
         Shop.DrainQueue() -- the free spot goes to whoever is first in line
@@ -2490,7 +2512,7 @@ function Shop.OnChat(event, text, sender, ...)
         if allow then
             notMine[key] = nil
             local ticket = Shop.NewTicket(name, { fullName = sender, class = class, dest = entry.dest, src = src,
-                                                  message = text, manual = true, portalRequested = not waterHere, forOrder = waterHere,
+                                                  message = said, manual = true, portalRequested = not waterHere, forOrder = waterHere,
                                                   named = waterHere }) -- counted as a hand invite
             ticket.unit = unit
             ns.Print(name .. " is in your group and wants " .. (waterHere and "food or water" or parsed.dest or "a portal") .. ". Added to the bar.")

@@ -2,13 +2,17 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.8.0"
+ns.VERSION = "2.8.1"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.8.1",
+        { mage = "Fixed: \"water and a port\" in party chat no longer drops the portal from the customer's row or saves their tip as a food and water sale. It now counts as asking for both, just like \"water and a port pls\"." },
+    },
     {
         version = "2.8.0",
         { mage = {
