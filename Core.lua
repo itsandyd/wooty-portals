@@ -2,13 +2,17 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.8.2"
+ns.VERSION = "2.8.3"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.8.3",
+        { mage = "In public chat, a line that only says \"WTB TB to UC\" now counts as a portal request without the word portal, when the city they're in is yours. It needs a buy word and two cities joined by \"to\", \"2\", \">\", \"-\" or \"from\". A please, a tip or a price is usually fine, but with other words in it Wooty may still ignore it. Your skipped classes, block list, room and runes apply as usual." },
+    },
     {
         version = "2.8.2",
         { mage = {

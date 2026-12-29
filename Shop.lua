@@ -2404,7 +2404,8 @@ function Shop.OnChat(event, text, sender, ...)
     if ticket then
         -- A hand invite starts without a known purchase. Preserve the buyer's
         -- request before a cast for someone else can suggest a destination.
-        local wantedDest = parsed.dest and ns.DestEnabled(parsed.dest) and (parsed.destExplicit or not parsed.origin)
+        local wantedDest = parsed.dest and ns.DestEnabled(parsed.dest) and (parsed.destExplicit or not parsed.origin
+            or parsed.routed and not (close or src == "SAY")) -- "wtb uc from tb" in public (2.8.3)
         local allow, _, _, isRequest = ns.Match.Decide(parsed, src, environment(name, text))
         -- a water buyer's "wtb water uc", from here or in public, is where they are, not a portal
         -- to there (2.7.1); from a portal customer it's a new destination, as before

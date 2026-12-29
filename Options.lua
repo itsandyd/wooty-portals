@@ -520,8 +520,8 @@ local function buildTargeting(page)
     note(page, "Only stops automatic invites. Anyone you invite by hand is still treated as a customer. A mage known to be under level 40 (in your group, targeted or seen in /who) can't make portals, so is still invited.", true)
 
     heading(page, "How picky to be")
-    check(page, "Public chat needs a portal word plus a buy word or a destination", db, "strictPublic", 1,
-        "On: \"LF portal\", \"wtb port UC\" and \"any mage port to TB?\" match. Off: any line containing \"portal\" matches.")
+    check(page, "Public chat needs a portal word plus a buy word or a destination, or \"wtb TB to UC\"", db, "strictPublic", 1,
+        "On: \"LF portal\", \"wtb port UC\" and \"any mage port to TB?\" match. Off: any line containing \"portal\" matches. Either way, \"wtb TB to UC\" matches when the city they're in is yours.")
     check(page, "Whispers and /say: a city name on its own is enough", db, "destinationOnly", 1,
         "Someone whispering just \"UC\" or \"inv\" gets an invite.")
     newLine(page, 12)
@@ -617,7 +617,7 @@ local function buildTargeting(page)
         for _, src in ipairs({ "TRADE", "GENERAL", "WHISPER" }) do
             local parsed = ns.Match.Parse(message)
             local invite, _, reason, isRequest = ns.Match.Decide(parsed, src, {
-                db = db, myCity = ns.MyCity(), destEnabled = ns.DestEnabled, sender = "Test", message = message,
+                db = db, myCity = ns.MyCity(), myTown = ns.MageCalls and ns.MageCalls.PickupTown(true), destEnabled = ns.DestEnabled, sender = "Test", message = message,
             })
             local place = not isRequest and ns.Shop.OrderPlace(parsed, message, src == "WHISPER") -- a water buyer's city is where they are
             lines[#lines + 1] = string.format("%s: %s|r   |cff9d9d9ddestination: %s, they are in: %s|r", src,

@@ -239,6 +239,7 @@ local function bareCity(words)
 end
 
 -- Returns a table describing the message:
+--   routed        : with no portal word, a buy word and "tb to uc" and nothing else (routeOf)
 --   service, intent, strongIntent, seller, invite : booleans
 --   advert        : an advert or offer for more than a bare sell word ("portals to any
 --                   city for tips"); seller is true too. "anyone selling water?" isn't one.
@@ -751,12 +752,82 @@ local function portalTypo(word)
     return false
 end
 
+-- "wtb tb to uc", "want to buy TB > UC", "need uc from tb": the two cities, where
+-- they are and where they're going, or nil (2.8.3). With no portal word the line
+-- has to be nothing but that: a buy word, the two cities joined once, and the
+-- words below, so whatever else is wanted ("water", "a tank", "a summon", "linen")
+-- makes it something else. A missed buyer is better than a wrong invite.
+local ROUTE_WORDS = set { "to", "from", "for", "a", "the", "i", "im", "me", "we", "us", "go", "get", "going", "looking",
+                          "someone", "anyone", "somebody", "anybody", "any", "mage", "mages", "can", "could", "will", "ill",
+                          "now", "asap", "atm", "rn", "well", "good", "inv", "invite" }
+-- only a buyer says these; with "need", "want" or "looking for" the line may be an
+-- offer ("need TB to UC? 50s PST"), so then a "?", "pst" or a price makes it nothing
+local ROUTE_BUY = set { "wtb", "buy", "buying", "ltb", "purchasing", "lf" }
+local ROUTE_ASKER = set { "anyone", "any1", "anybody", "someone", "somebody", "any", "who", "u", "you", "ya", "mage", "mages" }
+local ROUTE_REACH = set { "pst", "whisper", "w", "?" }
+local ROUTE_PAY = set { "tip", "tips", "tipping", "pay" }
+local ROUTE_PAYS = set { "will", "ill", "can", "paying", "pay", "tip", "tipping" } -- "will tip", "paying 50s"
+local ROUTE_UNIT = set { "s", "g", "silver", "silv", "gold" } -- not copper: that's ore too
+local function routeOf(message)
+    local plain = visibleText(message)
+    if plain:find("[\128-\255]") then return nil end -- words in other alphabets can't be read here
+    local words = tokenize(plain)
+    local from, to, buys, sure, asker, unsure
+    local function city(i)
+        local entry = words[i + 1] and ALIASES[words[i] .. " " .. words[i + 1]]
+        if entry then return entry, i + 2 end
+        return ALIASES[words[i]], i + 1
+    end
+    local i, priced = 1, nil -- priced: where the last price ended
+    while words[i] do
+        local word, before, a, after = words[i], words[i - 1], city(i)
+        local price = (word:match("^%d+[sg]$") or word:match("^%d+g%d+s$")) and i + 1
+            or word:match("^%d+$") and ROUTE_UNIT[words[i + 1]] and i + 2
+        if price then
+            if STRONG_INTENT[before] and before ~= "paying" then return nil end -- "wtb 20 gold": what they're after
+            unsure = unsure or not (ROUTE_PAYS[before] or priced == i)
+            i, priced = price, price
+        elseif a then
+            local join = words[after]
+            local b, last
+            if words[after + 1] then b, last = city(after + 1) end
+            if from or a.place or not b or b.place or a.key == b.key then return nil end
+            if join == "to" or join == "2" or join == ">" then from, to = a.key, b.key
+            elseif join == "from" then from, to = b.key, a.key
+            else return nil end
+            local more = words[last]
+            if words[last - 1] == "if" and to == b.key and more and not (OFFER_PLEASE[more] or more == "?" or more:match("^%d")) then
+                return nil -- "need SW 2, if u can": not Ironforge; only a please, a "?" or a price may follow it
+            end
+            i = last
+        elseif STRONG_INTENT[word] and word ~= "lfm" then
+            if asker then return nil end -- "anyone need tb to uc": someone offering it
+            if buys and custom.intent[word] then return nil end -- "wtb summon tb to uc", with "summon" a buy word of your own
+            buys, sure, i = true, sure or ROUTE_BUY[word] or custom.intent[word], i + 1
+        elseif ROUTE_PAY[word] then
+            if before == "for" or before == "a" or STRONG_INTENT[before] then return nil end -- "looking for tips"
+            unsure = unsure or not (ROUTE_PAYS[before] or word == "tipping")
+            i = i + 1
+        elseif ROUTE_REACH[word] then
+            unsure, i = true, i + 1
+        elseif asker and (word == "go" or word == "going") then
+            return nil -- "lf someone going tb to uc": company
+        elseif ROUTE_WORDS[word] or COURTESY[word] then
+            asker, i = asker or ROUTE_ASKER[word], i + 1
+        else
+            return nil
+        end
+    end
+    if buys and from and (sure or not unsure) then return from, to end
+end
+
 local LANDMARK = { bank = true, ah = true, auction = true, inn = true, gate = true, gates = true, mailbox = true,
                    flight = true, fp = true, zep = true, zeppelin = true, tower = true }
 function Match.Parse(message, close)
     -- "out of uc", "near the org bank", "around thunder bluff": where they are, as "from",
     -- only with a known city straight after ("near Auction House", "around, uc port" stay) (2.2.4)
     message = message or ""
+    local typed = message
     for _, marker in ipairs({ "near", "outside", "by", "around" }) do
         local ci = marker:gsub("%a", function(c) return "[" .. c:upper() .. c .. "]" end)
         message = message:gsub("%f[%a]" .. ci .. "(%s+)(%a+)(%s+)(%a+)(%s*)(%a*)", function(gap, a, gap2, b, gap3, c)
@@ -1022,6 +1093,10 @@ function Match.Parse(message, close)
         end
     end
     result.mentions, result.placeWords = mentions, words -- for Match.OrderCity
+    if result.strongIntent and not (result.service or result.seller or result.offer) then
+        local from, to = routeOf(typed)
+        result.routed = from ~= nil and from == result.origin and to == result.dest or nil
+    end
     local bare = bareCity(words)
     result.bare = bare ~= nil and not result.origin -- "uc to" says where they are
     if close and result.bare and not result.dest then
@@ -1583,7 +1658,9 @@ function Match.Decide(parsed, src, env)
 
     -- your "always invite" phrases make it a request; everything below still applies (1.2.0)
     local always = not (isRequest or src == "PARTY") and Match.ListIn(db.alwaysPhrases, env.message)
-    if always then
+    -- public chat: "wtb tb to uc" has no portal word but can't be much else (2.8.3)
+    local routed = parsed.routed and not (isRequest or always or private or src == "PARTY")
+    if always or routed then
         isRequest = true
     end
 
@@ -1607,7 +1684,7 @@ function Match.Decide(parsed, src, env)
         return false, "blocked", "contains blocked word \"" .. banned .. "\"", false
     end
 
-    if parsed.origin and db.skipOtherOrigin and parsed.origin ~= env.myCity
+    if parsed.origin and (db.skipOtherOrigin or routed) and parsed.origin ~= env.myCity
         and not samePlace(parsed.origin, env.myTown) and not samePlace(parsed.origin, env.myZone)
         and not samePlace(parsed.origin, env.mySubzone) then
         return false, "origin", "they are in " .. parsed.origin .. ", not here", true
