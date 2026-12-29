@@ -1,8 +1,8 @@
 -- Cities.lua: the Cities tab's numbers (2.6.0). How many people asked for a
 -- portal in each city in the last hour, counted from this player's own chat,
 -- and how many Wooty mages are there. Counting never invites, whispers, adds
--- a row, saves or sends anything. "Count me" (2.7.0, off by default) is the
--- one thing here that sends: see "Open shops".
+-- a row, saves or sends anything. "Count me" (2.7.0; on by default since
+-- 2.8.2, after a one-time notice) is the one thing here that sends: see "Open shops".
 local _, ns = ...
 local Cities = {}
 ns.Cities = Cities
@@ -115,7 +115,7 @@ local function onChat(event, text, sender, _, channelName, _, _, zoneChannelID, 
 end
 
 ---------------------------------------------------------------------------
--- Open shops (2.7.0): the "L" message. A mage who ticks "Count me" tells the
+-- Open shops (2.7.0): the "L" message. A mage with "Count me" on tells the
 -- guild, WootyNet and the WootyPortals channel which listed city their open
 -- shop is in, then "" when it isn't there any more.
 ---------------------------------------------------------------------------
@@ -180,7 +180,8 @@ local jobs = {} -- [route] = the one message in the queue
 local failed = {} -- [route] = { place, untilAt }: it didn't go out; when to try it again
 local lost = {} -- [route] = how often the channel was lost, so a late answer about a message is known to be old
 
--- What others may still be counting is kept for a /reload, for this character.
+-- What others may still be counting is kept for a /reload, for this character, and
+-- dropped at login unless Count me is on (ns.InitDB).
 local function save(route)
     if type(ns.char.counted) ~= "table" then ns.char.counted = {} end
     local last = told[route]
@@ -325,6 +326,48 @@ ns.Transport.OnChannelLost(function(route)
     end
 end)
 
+---------------------------------------------------------------------------
+-- The notice (2.8.2): "Count me" goes on once a mage has seen it, once per
+-- character, the first time they open their shop. Until they answer nothing is
+-- sent. Closed without an answer, it's back the next time the shop opens; put
+-- away by Wooty itself, for a fight or another of its windows, once that's over.
+---------------------------------------------------------------------------
+local askWanted = false
+local askFrom = math.huge -- GetTime(): the game closes every window as the world appears, and What's new comes 3 s after that
+
+local function tryAsk()
+    if not askWanted then return end
+    if ns.char.countMeAsked or not ns.open then askWanted = false; return end
+    local UI = ns.UI
+    if not UI.CountNotice or GetTime() < askFrom or next(loading) or InCombatLockdown() or not UIParent:IsShown()
+        or UI.WhatsNewShown() or UI.ChannelPromptVisible() or ns.Options.InUse and ns.Options.InUse() then return end -- one window at a time
+    askWanted = false
+    UI.CountNotice()
+end
+
+function Cities.AskSoon()
+    if ns.customerMode ~= false or not ns.char or ns.char.countMeAsked or not ns.open then return end
+    askWanted = true
+    tryAsk()
+end
+
+-- A fight, or another Wooty window: the notice goes, unanswered, and is back after it.
+function Cities.StandAside()
+    if ns.UI.CountNoticeShown and ns.UI.CountNoticeShown() then
+        ns.UI.HideCountNotice()
+        Cities.AskSoon()
+    end
+end
+
+-- Their answer: the notice's, or the tick box's.
+function Cities.Decide(on)
+    ns.char.countMe, ns.char.countMeAsked = on, true
+    askWanted = false
+    if ns.UI.HideCountNotice then ns.UI.HideCountNotice() end
+    Cities.CheckShare()
+    if Cities.OnDecided then Cities.OnDecided() end -- the Cities tab, if it's been opened
+end
+
 -- In Trade now? It's only joined in cities. The channel's ID, where the game
 -- gives it, works in every language.
 local function inTrade()
@@ -363,6 +406,7 @@ local function tick()
     forgetShops(now)
     Cities.CheckShare()
     listen(now)
+    tryAsk()
 end
 
 -- Two pairs of events mark a loading screen. It's over when both have ended.
@@ -373,6 +417,7 @@ local function onLoading(pair, started)
     loading[pair] = started
     if started then lastTick = nil end
     look() -- where it ended, in case you move again before the next check
+    askFrom = GetTime() + 4
 end
 
 function Cities.ListenedMinutes()
@@ -436,7 +481,7 @@ function Cities.Report()
 end
 
 local frame = CreateFrame("Frame")
-for _, event in ipairs({ "PLAYER_LOGIN", "CHAT_MSG_CHANNEL", "CHAT_MSG_SAY", "CHAT_MSG_YELL" }) do
+for _, event in ipairs({ "PLAYER_LOGIN", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "CHAT_MSG_CHANNEL", "CHAT_MSG_SAY", "CHAT_MSG_YELL" }) do
     frame:RegisterEvent(event)
 end
 for event in pairs(LOADING) do pcall(frame.RegisterEvent, frame, event) end -- a client without one of these errors
@@ -447,6 +492,11 @@ frame:SetScript("OnEvent", function(_, event, ...)
     if event == "PLAYER_LOGIN" then
         C_Timer.NewTicker(TICK, tick)
         if ns.customerMode == false then restore() end
+        askFrom = GetTime() + 4
+    elseif event == "PLAYER_REGEN_DISABLED" then
+        Cities.StandAside()
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        tryAsk()
     elseif LOADING[event] then
         onLoading(unpack(LOADING[event]))
     elseif MOVED[event] then

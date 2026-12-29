@@ -2,13 +2,23 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.8.1"
+ns.VERSION = "2.8.2"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.8.2",
+        { mage = {
+            text = "The Cities tab can now count most open Wooty shops. When you open your shop, a one-time notice asks about Count me. OK or its x turns it on, and Turn it off leaves it off. Escape closes it without an answer, and it's back the next time you open your shop. Nothing is sent until you answer. If you'd already ticked Count me, nothing changes. With it on, while your shop is open in a city on the list, other Wooty players' add-ons receive your character name, the city and your Wooty version, through your guild, the hidden WootyNet channel and the WootyPortals channel (those you're in). The tab only shows a number. After you close your shop they can go on counting you for up to 9 minutes. To turn it off, untick Count me on the Cities tab (type /wooty cities). It's set for each character.",
+            button = "Open Cities", open = function() ns.Options.Toggle("cities") end,
+          },
+          customer = "Wooty now asks each mage once whether their open shop may count on the Cities tab. Your add-on ignores those messages, and nothing new is sent from this character." },
+        { mage = "With \"Invite food and water buyers\" on, someone invited for water now shows what they ordered, such as \"2 water\", instead of \"where to?\"." },
+        { customer = "In a portal city, Write a request in Find a mage now writes \"WTB port to Thunder Bluff from Orgrimmar\", so mages with an open shop there can invite you. Anywhere else it still asks for a pickup." },
+    },
     {
         version = "2.8.1",
         { mage = "Fixed: \"water and a port\" in party chat no longer drops the portal from the customer's row or saves their tip as a food and water sale. It now counts as asking for both, just like \"water and a port pls\"." },
@@ -34,7 +44,7 @@ ns.NEWS_HISTORY = {
     {
         version = "2.7.0",
         { mage = {
-            text = "The Cities tab can now count open shops, not only On call mages. To be counted, tick Count me on the Cities tab (type /wooty cities). It's off unless you tick it, for each character. While your shop is open in a city on the list, other Wooty players' add-ons then receive your character name, the city and your Wooty version, through your guild, the hidden WootyNet channel and the WootyPortals channel (those you're in). The list only shows a count. Untick it to stop. Mages who haven't ticked it, or haven't updated, aren't counted unless they're On call, so the real numbers may be higher.",
+            text = "The Cities tab can now count open shops, not only On call mages. To be counted, tick Count me on the Cities tab (type /wooty cities). It's off unless you tick it, for each character. While your shop is open in a city on the list, other Wooty players' add-ons then receive your character name, the city and your Wooty version, through your guild, the hidden WootyNet channel and the WootyPortals channel (those you're in). The list only shows a count. Untick it to stop. Mages who haven't ticked it, or haven't updated, aren't counted unless they're On call, so the real numbers may be higher. Changed in 2.8.2: a one-time notice now asks about it when you open your shop.",
             button = "Open Cities", open = function() ns.Options.Toggle("cities") end,
           },
           customer = "Mages can now choose to tell other Wooty mages which city their open shop is in. Your add-on ignores those messages, and nothing new is sent from this character." },
@@ -496,7 +506,8 @@ local CHAR_DEFAULTS = {
     -- channelPromptTries (no default): showings the game closed before they could be read
     channelWelcomed = false, -- the one-time "joined /N" line was printed
     channelShown = false, -- the channel was added to the main chat tab once
-    countMe = false, -- tell other Wooty mages which city the open shop is in (Cities tab, 2.7.0)
+    countMe = false, -- tell other Wooty mages which city the open shop is in (Cities tab, 2.7.0). Since 2.8.2 a notice asks...
+    countMeAsked = false, -- ...and this says they've answered it, or ticked or unticked the box themselves
     wootyNet = true, -- share data with other Wooty players over the hidden WootyNet channel
 }
 
@@ -581,12 +592,17 @@ function ns.InitDB()
     if type(WootyPortalsCharDB) ~= "table" then
         WootyPortalsCharDB = {}
     end
+    -- "Count me" is on only if it was ticked before 2.8.2, which had no countMeAsked, or
+    -- their answer is saved. Off, and nothing saved about it can send anything.
+    local asked = WootyPortalsCharDB.countMeAsked
+    local counting = WootyPortalsCharDB.countMe == true and (asked == nil or asked == true)
+    WootyPortalsCharDB.countMe, WootyPortalsCharDB.countMeAsked = counting, counting or asked == true
+    if not counting then WootyPortalsCharDB.counted = nil end
     -- Existing characters keep their choice. Only mage shops join by default.
     local mage = select(2, UnitClass("player")) == "MAGE"
     if WootyPortalsCharDB.channel == nil then WootyPortalsCharDB.channel = mage end
     mergeDefaults(WootyPortalsCharDB, CHAR_DEFAULTS)
     ns.char = WootyPortalsCharDB
-    ns.char.countMe = ns.char.countMe == true -- a damaged value isn't consent
     ns.char.takeCalls = nil -- the old shop setting never starts an On call shift
     if not ns.char.tour then
         if newSetup then ns.char.newsSince = ns.VERSION end

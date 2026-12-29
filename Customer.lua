@@ -490,6 +490,14 @@ local function requestLocation()
     return place, place and ("at " .. place) or "location unknown"
 end
 
+-- The portal city this place is, for a request an open shop there invites for.
+-- Nil anywhere else, and in the other faction's cities: nobody could sell there.
+local function requestCity(place)
+    local city = ns.CityByKey[place]
+    if city and not city.later and not city.maybe
+        and (city.faction == "Both" or city.faction == UnitFactionGroup("player")) then return city.key end
+end
+
 local function writeRequest(f)
     if not destination or active or f.draft or not f.write:IsShown() then return end
     local location = requestLocation()
@@ -524,8 +532,10 @@ local function openRequestInChat(f)
     end
     for _, channel in ipairs(publicChannels()) do
         if channel.id == draft.channel.id and channel.name == draft.channel.name then
-            local text = ("/%d LF mage pickup (Liminal Passage): %s, need a ride to %s."):format(
-                channel.id, description, draft.dest)
+            local city = requestCity(place)
+            local text = city and ("/%d WTB port to %s from %s"):format(channel.id, draft.dest, city)
+                or ("/%d LF mage pickup (Liminal Passage): %s, need a ride to %s."):format(
+                    channel.id, description, draft.dest)
             local openChat = (ChatFrameUtil and ChatFrameUtil.OpenChat) or ChatFrame_OpenChat
             -- The explicit frame keeps a focused non-chat text box from intercepting the draft.
             local ok, box

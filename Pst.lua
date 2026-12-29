@@ -160,7 +160,7 @@ end
 -- and the tooltip alike: "send" and the words, why not ("asked", "blocked",
 -- "empty", "locked", "paused", "gone"), or nil where there's nothing to ask.
 function Pst.AskState(entry)
-    if not (entry and ns.Shop.CanSetDestination(entry)) or entry.dest then return nil end
+    if not (entry and ns.Shop.CanSetDestination(entry)) or entry.dest or ns.Shop.GoodsOnly(entry) then return nil end
     if not ns.Shop.OnBar(entry) then return "gone" end
     local state = entry.pstOnly and ns.Shop.PstState(entry)
     if state and state ~= true then return state end

@@ -175,7 +175,11 @@ function Shop.SetOpen(open)
         if not ns.onCall then ns.Print("The portal shop is |cffff4040closed|r.") end
     end
     refreshUI()
-    if ns.Cities then ns.Cities.CheckShare() end -- "Count me" (2.7.0)
+    if ns.Cities then
+        ns.Cities.CheckShare() -- "Count me" (2.7.0)
+        if open then ns.Cities.AskSoon()
+        elseif ns.UI.HideCountNotice then ns.UI.HideCountNotice() end -- its words are about an open shop
+    end
 end
 
 function Shop.Toggle()
@@ -206,6 +210,7 @@ function Shop.NewTicket(name, fields)
     local waiting, row = Shop.Unqueue(name), ns.orders[name]
     ns.orders[name] = nil
     ticket.order = mergeOrder(mergeOrder(row and row.order, waiting and waiting.order), ticket.order)
+    ticket.portalSaid = ticket.portalSaid or waiting and waiting.portalSaid or Shop.SaidPortal(ticket.fullName or name)
     if row and row.order then row.movedTo = ticket end
     if waiting then waiting.movedTo = ticket end
     return ticket
@@ -440,6 +445,7 @@ function Shop.CloseTicket(ticket, reason)
     end
     local awaitingArrival = ticket.call and ns.MageCalls.TicketClosed(ticket, reason)
     ns.tickets[ticket.name] = nil
+    if ticket.joined then Shop.ForgetPortal(ticket.fullName or ticket.name) end -- that visit is over
     busyLine.settled(ticket)
 
     if reason == "expired" or reason == "declined" or (reason == "left" and ticket.otherCity) then
@@ -771,7 +777,7 @@ local function invite(entry, again)
         Shop.NewTicket(entry.name, { fullName = entry.fullName, class = entry.class, dest = entry.dest,
                                      src = entry.src, message = entry.message, order = entry.order, forOrder = entry.forOrder,
                                      named = entry.named, pst = entry.pst, portalRequested = entry.pst and entry.portalRequested or nil,
-                                     whispered = entry.whispered })
+                                     whispered = entry.whispered, portalSaid = entry.portalSaid })
         ns.tickets[entry.name].invites = 1
         if entry.queued or entry.pstOnly then entry.movedTo = ns.tickets[entry.name] end
     end
@@ -933,6 +939,7 @@ local function enqueue(from)
     end
     local entry = { name = from.name, fullName = from.fullName, class = from.class, dest = from.dest, src = from.src,
                     message = from.message, created = time(), paid = 0, joined = false, queued = true, forOrder = from.forOrder,
+                    portalSaid = Shop.SaidPortal(from.fullName or from.name),
                     named = from.named, pst = from.pst, portalRequested = from.pst and from.portalRequested or nil,
                     order = ns.orders[from.name] and ns.orders[from.name].order } -- their order row comes along
     if entry.order then ns.orders[from.name].movedTo = entry end
@@ -2075,6 +2082,61 @@ end
 -- did, at any time, gets the portal messages after their tip, as before 2.7.1
 -- (completeTrade).
 waterBuyer.asked = {} -- [history key] = true
+
+-- Whether someone is here for food or water only (2.8.2): the one place that
+-- decides it for their row, its tooltip and the right-click, from what their
+-- ticket holds. They've ordered some, have no city, and nothing they've said
+-- names a portal. In doubt they may want one, so the row says "where to?".
+-- Invites, whispers and sales don't use it: those go by ticket.forOrder.
+function Shop.GoodsOnly(ticket)
+    if ticket.orderOnly then return true end
+    return not (ticket.dest or ticket.call or ticket.portalSaid) and (ticket.forOrder or ticket.order or ticket.filled) and true or false
+end
+
+local PORTAL_FOR = 600 -- seconds a portal asked for before they had a ticket still counts
+waterBuyer.portalAt = {} -- [history key] = when they last named a portal
+function Shop.ForgetPortal(address) waterBuyer.portalAt[historyKey(address)] = nil end
+function Shop.SaidPortal(address)
+    local at = waterBuyer.portalAt[historyKey(address)]
+    return at ~= nil and time() - at < PORTAL_FOR or nil
+end
+
+-- "no port, just water", "don't need a portal", "water instead of a port", or
+-- "just water" on its own. Not "no port yet?", nor "just some water too".
+do
+    local function set(words)
+        local out = {}
+        for word in words:gmatch("%S+") do out[word] = true end
+        return out
+    end
+    local PORTAL, NEGATES = set("port ports portal portals tele teleport tp"), set("no not without instead dont")
+    local BETWEEN, UNSURE = set("a an the any of for need want"), set("yet still too also and plus another more")
+    function waterBuyer.takesBack(parsed, text)
+        if text:find("?", 1, true) then return false end
+        local negated, denied, only = false, false, false
+        for word in text:lower():gsub("\226\128\153", ""):gsub("'", ""):gsub("[,.;:!]", " , "):gmatch("%S+") do
+            if UNSURE[word] then return false end
+            if PORTAL[word] and negated then denied = true end
+            only = only or word == "just" or word == "only"
+            negated = NEGATES[word] or negated and BETWEEN[word] or false -- "no, port please" doesn't
+        end
+        if parsed.service then return denied end
+        return only and ns.Match.ParseOrder(text, true) ~= nil
+    end
+end
+
+-- Every line read from someone, before anything is made of it.
+function waterBuyer.hear(history, entry, parsed, text, src, asks)
+    local said
+    if waterBuyer.takesBack(parsed, text) then said = false
+    elseif parsed.service or parsed.pickupOnly or asks and (parsed.dest or not parsed.invite or waterBuyer.always(text, src)) then said = true
+    else return end -- a bare "inv pls" names nothing
+    waterBuyer.portalAt[history] = said and time() or nil
+    if entry and (entry.portalSaid or false) ~= said then
+        entry.portalSaid = said or nil
+        refreshUI()
+    end
+end
 function Shop.AskedPortal(entry)
     return entry and waterBuyer.asked[historyKey(entry.fullName or entry.name)] or false
 end
@@ -2327,7 +2389,10 @@ function Shop.OnChat(event, text, sender, ...)
     if src == "PARTY" then text = waterBuyer.partyLine(text) end
     local parsed = ns.Match.Parse(text, close)
     if parsed.pickupOnly then -- a ride or portal wanted: not this shop's, but not only water either
-        if ticket or ns.db.channels[src] then waterBuyer.asked[history] = true end
+        if ticket or ns.db.channels[src] then
+            waterBuyer.asked[history] = true
+            waterBuyer.hear(history, ticket, parsed, text, src)
+        end
         return
     end
 
@@ -2349,7 +2414,7 @@ function Shop.OnChat(event, text, sender, ...)
         if place and (Shop.InCity(place) or not (close or src == "SAY") and not isRequest) then
             wantedDest, ticket.named = false, true -- its invites go on as 2.7.0's did (roomForTicket)
         end
-        Shop.NoteAsk(history, src, name, text, parsed, isRequest)
+        waterBuyer.hear(history, ticket, parsed, text, src, Shop.NoteAsk(history, src, name, text, parsed, isRequest))
         if (unsaid or ticket.forOrder) and (wantedDest or parsed.service and (allow or ticket.named)) then
             ticket.portalRequested, ticket.forOrder = true, nil
         end
@@ -2413,6 +2478,7 @@ function Shop.OnChat(event, text, sender, ...)
     local mage = ns.Match.MageVerdict(parsed, src, class, level)
     local allow, code, reason, isRequest = ns.Match.Decide(parsed, src, environment(name, text, class, level))
     local asks = Shop.NoteAsk(history, src, name, text, parsed, isRequest)
+    waterBuyer.hear(history, nil, parsed, text, src, asks)
     if isRequest then ns.Pst.Drop(sender) end -- a real request now: its short reply's row goes
     if code == "unknown_origin" and not member then
         if whereHere[name] then
@@ -3422,7 +3488,7 @@ local function completeTrade(current)
             ns.Match.FinishOrder(order)
             if entryFor(current.target) == entry then ns.Print(entry.name .. " still wants " .. Shop.OrderText(order) .. ".") end
         else
-            entry.order = nil
+            entry.order, entry.filled = nil, true
             if entry.orderOnly and ns.orders[entry.name] == entry then
                 ns.orders[entry.name] = nil
             end
@@ -4922,6 +4988,10 @@ function ask()
     local tour = not update and tourDue()
     local news = update and channelSettled
     if ns.customerMode and ns.Customer.InUse() then return end
+    if ns.UI.CountNoticeShown() then -- one window at a time: again once they've answered it
+        askSoon()
+        return
+    end
     if ns.UI.WhatsNewShown() or ns.Options and ns.Options.InUse and ns.Options.InUse()
         or news and ns.UI.ChannelPromptVisible() then
         return

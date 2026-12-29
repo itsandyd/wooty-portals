@@ -1430,7 +1430,7 @@ local function buildStats(page)
 end
 
 -- Buyers and Wooty mages by city (2.6.0, Cities.lua). It only shows counts,
--- and opening it sends nothing; only ticking "Count me" (2.7.0) does.
+-- and opening it sends nothing; only "Count me" (2.7.0) does, while the shop is open.
 local function buildCities(page)
     page.headingFont = UI.CustomerFont("GameFontNormal")
     page.smallFont = UI.CustomerFont("GameFontHighlightSmall")
@@ -1481,12 +1481,12 @@ local function buildCities(page)
     local unknown = row(C.dim)
     newLine(page, 8)
     local refresh
-    check(page, "Count me: show other Wooty mages which city my open shop is in", ns.char, "countMe", 1,
-        nil, function()
-            ns.Cities.CheckShare()
-            refresh()
-        end)
-    note(page, "Off unless you tick it. Other Wooty players' add-ons receive your character name, the city your shop is open in and your Wooty version, while it's open. The list only shows a count. It's sent as hidden add-on messages to your guild, WootyNet and the WootyPortals channel (those you're in): once your shop has been open with this ticked for a minute in a city on this list, then about every 4 minutes. When you close it, go On call, leave the city or untick this, they're told to stop counting you. If that doesn't reach them, or you log out, they can go on counting you for up to 9 minutes. This character only.", true) -- not part of the box, so a click on it changes nothing
+    local box = check(page, "Count me: show other Wooty mages which city my open shop is in", ns.char, "countMe", 1, nil, ns.Cities.Decide)
+    ns.Cities.OnDecided = function()
+        box.Refresh()
+        refresh()
+    end
+    note(page, "A notice asks about it when you open your shop: OK or its x turns this on. Nothing is sent until then, or until you tick this yourself. To turn it off, untick it. Other Wooty players' add-ons receive your character name, the city your shop is open in and your Wooty version, while it's open. The list only shows a number. It's sent as hidden add-on messages to your guild, WootyNet and the WootyPortals channel (those you're in): once your shop has been open with this ticked for a minute in a city on this list, then about every 4 minutes. When you close it, go On call, leave the city or untick this, they're told to stop counting you. If that doesn't reach them, or you log out, they can go on counting you for up to 9 minutes. This character only.", true) -- not part of the box, so a click on it changes nothing
     newLine(page, 8)
     note(page, "Buyers: people Wooty heard ask for a portal in the last hour, counted once each. It listens to /say, /yell and the channels you've joined, except LocalDefense, even ones hidden from your chat window. Whispers, party, raid and guild chat, pickup requests and players you've blocked don't count. If they say they're in a city on this list, they count there. Otherwise people in General, /say and /yell count for the city you're in, if any, and people in other channels who name another place are left out.", true)
     local listened = { (note(page, "", true)) }
@@ -1504,7 +1504,7 @@ local function buildCities(page)
         end
         changed = set(listened, "Listened for " .. report.minutes .. " of the last 60 minutes. Only time you were in Trade counts.") or changed
         changed = set(mages, report.noMages and "Wooty mages can't be shown: " .. report.noMages
-            or "Wooty mages: other mages you've heard from there, counted once each. That's On call mages whose offer you got in the last 90 seconds, and open shops with Count me ticked that you heard from in the last 9 minutes. Some may have just left. Players you've blocked don't count. Open shops that haven't ticked it aren't counted either, so the real number may be higher, and \"none seen\" doesn't mean nobody is there. You're added while you're On call and ready, or while your shop is open there with Count me ticked, even if others haven't been told yet.") or changed
+            or "Wooty mages: other mages you've heard from there, counted once each. That's On call mages whose offer you got in the last 90 seconds, and open shops with Count me on that you heard from in the last 9 minutes. Some may have just left. Players you've blocked don't count. Open shops with it off, or on a Wooty version older than 2.8.2 that never ticked it, aren't counted either, so the real number may be higher, and \"none seen\" doesn't mean nobody is there. You're added while you're On call and ready, or while your shop is open there with Count me on, even if others haven't been told yet.") or changed
         if changed then reflow(page) end
     end
     onRefresh(page, refresh)
@@ -1872,7 +1872,7 @@ local function buildGeneral(page)
             ns.Channel.Set(value)
         end)
     check(page, "Share data with other Wooty players in the background (hidden channel)", ns.char, "wootyNet", 1,
-        "Lets the leaderboard, On call and the Cities tab find other Wooty players through a hidden channel, WootyNet. It never shows in your chat windows and carries no chat. Turning it off doesn't turn off Count me on the Cities tab, which can also use your guild and the WootyPortals channel. This character only. Same as /wooty net on | off.", function(value)
+        "Lets the leaderboard, On call and the Cities tab find other Wooty players through a hidden channel, WootyNet. It never shows in your chat windows and carries no chat. Turning it off doesn't turn off Count me: with that on, while your shop is open, other Wooty players' add-ons still receive your character name, city and Wooty version through your guild and the WootyPortals channel, and can count you for up to 9 minutes after you close. To turn that off, untick Count me on the Cities tab. This character only. Same as /wooty net on | off.", function(value)
             ns.Net.Set(value)
         end)
 
@@ -2186,5 +2186,6 @@ function Options.Toggle(name)
         create()
     end
     window:Show()
+    ns.Cities.StandAside() -- the Count me notice waits
     Options.Select(name or currentTab)
 end

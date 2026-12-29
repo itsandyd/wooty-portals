@@ -770,7 +770,7 @@ local function createRow(index)
         elseif ticket.demo then
             tip:SetText("A sample row: clicks do nothing here", 1, 1, 1)
         else
-            tip:SetText("Left-click: choose their city", 1, 1, 1)
+            tip:SetText(ns.Shop.GoodsOnly(ticket) and "Food and water only, so far. Left-click if they want a portal too." or "Left-click: choose their city", 1, 1, 1)
             local line = askLine(ticket)
             if line then tip:AddLine(line, 1, 1, 1, true) end
         end
@@ -912,6 +912,20 @@ local function ticketStatus(ticket)
     end
     local c = STATUS[kind]
     return text, c[1], c[2], c[3]
+end
+
+-- The "Going to" column. Someone here for food or water only (2.8.2) shows what
+-- they ordered, until it's filled or they ask for a portal too (Shop.GoodsOnly).
+local function goingTo(ticket)
+    if ticket.dest and not ticket.orderOnly then return ticket.dest end
+    if ticket.orderOnly or not ns.Shop.GoodsOnly(ticket) then
+        return ticket.orderOnly and "|cff808080no portal|r" or ns.Pst.JustAsked(ticket) and "|cff40ff40sent|r" or "|cffff8040where to?|r"
+    elseif ns.db.orders and ticket.order then
+        local order = ticket.order
+        return "|cfff2f280" .. (order.water and order.food and ns.Shop.OrderShort(order)
+            or order.water and order.water .. " water" or (order.food or 0) .. " food") .. "|r"
+    end
+    return "|cff808080no portal|r"
 end
 
 -- Demo mode (2.2.0, idea from Khromium): sample rows that only the bar
@@ -2031,8 +2045,7 @@ function UI.Refresh()
         end
         -- an orange ! after someone who took earlier portals without a tip (the tooltip says how many)
         setLayoutText(row.name, ticket.name .. (not ticket.demo and ns.Shop.FreeRides(ticket.name, ticket) > 0 and " |cffff8040!|r" or ""))
-        setLayoutText(row.dest.text, ticket.orderOnly and "|cff808080no portal|r" or ticket.dest
-            or ns.Pst.JustAsked(ticket) and "|cff40ff40sent|r" or "|cffff8040where to?|r")
+        setLayoutText(row.dest.text, goingTo(ticket))
         retip(row.dest) -- the row may be someone else's now, or ready to be asked again
         -- Orders have their own measured column to the left of the x.
         local order = ns.db.orders and ticket.order
@@ -2798,6 +2811,84 @@ UI.OnFontsChanged(function()
 end)
 
 ---------------------------------------------------------------------------
+-- The one-time "Count me" notice (2.8.2, Cities.lua says when). Only a click
+-- answers it: OK and the x are yes, "Turn it off" is no. However else it closes
+-- (Escape, a loading screen, a stun, another window) it's unanswered.
+---------------------------------------------------------------------------
+local counting
+
+local function createCounting()
+    local titleBar, title
+    counting, titleBar, title = dialog("WootyPortalsCountNotice")
+
+    local heading = label(counting, "GameFontNormal")
+    heading:SetTextColor(unpack(COLOR.accent))
+    heading:SetWordWrap(true)
+    heading:SetText("Count me")
+    local body = label(counting, "GameFontHighlight")
+    body:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -8)
+    body:SetWordWrap(true)
+    body:SetJustifyV("TOP")
+    body:SetSpacing(3)
+    body:SetText("Your open shop can now count on the Cities tab. Other Wooty players' add-ons receive your character name, city and Wooty version. The tab only shows a number.")
+    counting.ok = promptButton("OK", tint(0.45), tint(0.6), counting)
+    counting.ok:SetBackdropBorderColor(unpack(COLOR.accent))
+    counting.ok:SetPoint("TOPLEFT", body, "BOTTOMLEFT", 0, -16)
+    counting.ok:SetScript("OnClick", function() ns.Cities.Decide(true) end)
+    counting.off = promptButton("Turn it off", COLOR.panel, COLOR.hover, counting)
+    counting.off:SetPoint("TOPLEFT", counting.ok, "TOPRIGHT", 8, 0)
+    counting.off:SetScript("OnClick", function() ns.Cities.Decide(false) end)
+    counting.close = promptButton("x", COLOR.panel, COLOR.hover, titleBar)
+    counting.close:SetPoint("RIGHT", -7, -1)
+    counting.close:SetScript("OnClick", function() ns.Cities.Decide(true) end)
+    local hint = label(counting, "GameFontHighlightSmall")
+    hint:SetPoint("TOPLEFT", counting.ok, "BOTTOMLEFT", 0, -12)
+    hint:SetTextColor(unpack(COLOR.dim))
+    hint:SetWordWrap(true)
+    hint:SetText("OK or the x turns it on. Escape closes this without an answer. Change it any time on the Cities tab: |cff69ccf0/wooty cities|r")
+
+    function counting.Reflow()
+        local titleW, titleH = measure("GameFontNormalLarge", title:GetText())
+        local xW, xH = measure("GameFontHighlight", "x")
+        local close = math.max(20, xW + 12, xH + 4)
+        local okW, wordH = measure("GameFontHighlight", "Turn it off")
+        local width = math.max(PROMPT_W, 44 + titleW + 12 + close + 8, (okW + 24) * 2 + 8 + PROMPT_PAD * 2)
+        local textW = width - PROMPT_PAD * 2
+        local headerH = math.max(PROMPT_TITLE, titleH + 18, close + 8)
+        counting:SetWidth(width)
+        titleBar:SetHeight(headerH)
+        counting.close:SetSize(close, close)
+        heading:ClearAllPoints()
+        heading:SetPoint("TOPLEFT", PROMPT_PAD, -(1 + headerH + 16))
+        for _, words in ipairs({ heading, body, hint }) do words:SetWidth(textW) end
+        local buttonW, buttonH = math.floor((textW - 8) / 2), math.max(28, wordH + 12)
+        counting.ok:SetSize(buttonW, buttonH)
+        counting.off:SetSize(buttonW, buttonH)
+        counting:SetHeight(1 + headerH + 16 + heading:GetStringHeight() + 8 + body:GetStringHeight() + 16 + buttonH + 12
+            + hint:GetStringHeight() + 16)
+    end
+end
+
+function UI.CountNotice()
+    if not counting then createCounting() end
+    counting.Reflow()
+    counting:Show()
+end
+
+function UI.CountNoticeShown()
+    return counting ~= nil and counting:IsShown() and true or false
+end
+
+-- Closing it here is no answer by itself.
+function UI.HideCountNotice()
+    if counting then counting:Hide() end
+end
+
+UI.OnFontsChanged(function()
+    if counting then counting.Reflow() end
+end)
+
+---------------------------------------------------------------------------
 -- Release notes share the dialog style. Only the history scrolls, so the
 -- version switch and dismissal stay reachable with long notes or large fonts.
 ---------------------------------------------------------------------------
@@ -3013,6 +3104,7 @@ function UI.WhatsNew(mode)
     if not news then createNews() end
     news.SetMode(mode or "latest")
     news:Show()
+    if ns.Cities then ns.Cities.StandAside() end
     if mode ~= "update" then UI.ReadNews() end
 end
 
