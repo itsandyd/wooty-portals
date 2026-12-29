@@ -559,6 +559,7 @@ local function cityMenuButton(index)
         b:SetScript("OnClick", function(self)
             local entry = UI.CityMenuEntry()
             cityMenu:Hide()
+            if entry and self.prepaid then ns.Options.Prepaid(entry) return end
             if entry and ns.DestEnabled(self.key) then ns.Shop.SetDestination(entry, self.key) end
         end)
         cityMenu.buttons[index] = b
@@ -586,7 +587,8 @@ local function openCityMenu(row)
     for _, city in ipairs(ns.myPortals or {}) do
         if ns.DestEnabled(city.key) then keys[#keys + 1] = city.key end
     end
-    if #keys == 0 then
+    local prepaid = entry.joined and (ns.Shop.Prepaid(entry) and "Prepaid details" or "Mark as prepaid") or nil -- the last one (2.10.0)
+    if #keys == 0 and not prepaid then
         ns.Print("You have no portals ticked for sale. See Settings > Targeting.")
         return
     end
@@ -614,9 +616,15 @@ local function openCityMenu(row)
         local w, h = measure(barFont(), key)
         width, height = math.max(width, w + 14), math.max(height, h + 8)
     end
+    if prepaid then
+        local w, h = measure(barFont(), prepaid)
+        width, height = math.max(width, w + 14), math.max(height, h + 8)
+        keys[#keys + 1] = prepaid
+    end
     for index, key in ipairs(keys) do
         local b = cityMenuButton(index)
-        b.key = key
+        b.prepaid = prepaid ~= nil and index == #keys
+        b.key = not b.prepaid and key or nil
         b.text:SetText(key)
         b.text:SetTextColor(unpack(key == entry.dest and COLOR.accent or { 1, 1, 1 }))
         b:SetSize(width, height)
@@ -658,6 +666,11 @@ local function rowTip(tip, ticket)
     end
     if ticket.order and ns.db.orders then
         tip:AddLine("Wants " .. ns.Shop.OrderText(ticket.order), 0.95, 0.95, 0.5)
+    end
+    local pass = ns.Shop.Prepaid(ticket)
+    if pass then
+        tip:AddLine("Prepaid " .. ns.Shop.PassEnds(pass) .. (ns.Shop.PassRuns(pass) and "" or " (ended, but this ride is still covered)")
+            .. ". " .. ns.Shop.PassUsed(pass) .. " used.", 0.41, 0.80, 0.94, true)
     end
     local rides = ns.Shop.FreeRideText(ticket.name, ticket)
     if rides then
@@ -774,6 +787,7 @@ local function createRow(index)
             tip:SetText(ns.Shop.GoodsOnly(ticket) and "Food and water only, so far. Left-click if they want a portal too." or "Left-click: choose their city", 1, 1, 1)
             local line = askLine(ticket)
             if line then tip:AddLine(line, 1, 1, 1, true) end
+            if ticket.joined then tip:AddLine("The menu can also mark them as prepaid.", 0.8, 0.8, 0.8, true) end
         end
         dest.says = askLine(ticket)
     end)
@@ -2045,7 +2059,8 @@ function UI.Refresh()
             row.name:SetTextColor(1, 1, 1)
         end
         -- an orange ! after someone who took earlier portals without a tip (the tooltip says how many)
-        setLayoutText(row.name, ticket.name .. (not ticket.demo and ns.Shop.FreeRides(ticket.name, ticket) > 0 and " |cffff8040!|r" or ""))
+        setLayoutText(row.name, ticket.name .. (not ticket.demo and ns.Shop.FreeRides(ticket.name, ticket) > 0 and " |cffff8040!|r" or "")
+            .. (ns.Shop.Prepaid(ticket) and " |cff69ccf0Prepaid|r" or ""))
         setLayoutText(row.dest.text, goingTo(ticket))
         retip(row.dest) -- the row may be someone else's now, or ready to be asked again
         -- Orders have their own measured column to the left of the x.

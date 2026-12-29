@@ -460,7 +460,7 @@ function Shop.CloseTicket(ticket, reason)
     if not awaitingArrival then Shop.CountNoShow(ticket) end
     if ticket.auto and not ticket.joined and reason ~= "removed" then Shop.KeepOrder(ticket) end
     if ticket.joined and (ticket.travelled or ticket.portal or ticket.filled or ticket.paid > 0) then
-        Shop.wants[historyKey(ticket.fullName or ticket.name)] = nil -- they've had what they asked for
+        Shop.Served(ticket) -- they've had what they asked for
     elseif ticket.back and reason == "busy" then
         Shop.BackFailed(ticket)
     end
@@ -636,7 +636,7 @@ end
 function Shop.FreeRides(name, ticket)
     local address = ticket and ticket.fullName or name
     local entry = type(address) == "string" and ns.db.freeRides[historyKey(address):lower()]
-    if not entry then
+    if not entry or ticket and Shop.Prepaid(ticket) or not ticket and Shop.PassOf(address) then
         return 0
     end
     local n, last = entry.n or 0, entry.last
@@ -649,14 +649,27 @@ function Shop.FreeRides(name, ticket)
     return n, last
 end
 
+-- Whether blocking this name would block someone prepaid: the block list goes by name alone.
+function Shop.BlocksPass(name)
+    local key = ns.BlockKey(name)
+    for _, pass in pairs(ns.db.prepaid) do
+        if Shop.PassRuns(pass) and ns.BlockKey(pass.who) == key then return true end
+    end
+    return false
+end
+
 -- Everyone who went through without tipping (the last 90 days), most recent
--- first: { name, n, last, blocked }. For the Stats page's "No tip" list.
+-- first: { name, n, last, blocked, spared = "Block non-tippers" leaves them
+-- alone }. Not someone prepaid: a ride saved without a realm may be theirs from
+-- another of your mages' realms. For the Stats page's "No tip" list.
 function Shop.NonTippers()
     local list = {}
     for key, entry in pairs(ns.db.freeRides) do
-        if type(entry) == "table" and (tonumber(entry.n) or 0) > 0 then
+        if type(entry) == "table" and (tonumber(entry.n) or 0) > 0 and not Shop.PassOf(key)
+            and (key:find("-", 1, true) or not Shop.BlocksPass(key)) then
             list[#list + 1] = { name = tostring(entry.name or key), n = tonumber(entry.n), last = tonumber(entry.last) or 0,
-                                blocked = ns.db.blocked[ns.BlockKey(tostring(entry.name or key))] ~= nil }
+                                blocked = ns.db.blocked[ns.BlockKey(tostring(entry.name or key))] ~= nil,
+                                spared = Shop.BlocksPass(tostring(entry.name or key)) or nil }
         end
     end
     table.sort(list, function(a, b)
@@ -674,7 +687,7 @@ function Shop.BlockNonTippers()
     local count = 0
     for _, entry in ipairs(Shop.NonTippers()) do
         local key, typed = ns.BlockKey(entry.name)
-        if key ~= "" and not ns.db.blocked[key] then
+        if key ~= "" and not ns.db.blocked[key] and not entry.spared then
             ns.db.blocked[key] = { name = typed, at = time(), reason = "went through without tipping" }
             count = count + 1
         end
@@ -695,6 +708,164 @@ function Shop.FreeRideText(name, ticket)
     end
     return string.format("No tip on %d earlier portal%s, last on %s", n, n == 1 and "" or "s",
         date("%d %b", last or time()))
+end
+
+---------------------------------------------------------------------------
+-- Prepaid customers (2.10.0): people who paid you up front for unlimited
+-- portals. ns.db.prepaid[Shop.PrepaidKey(name)] = { who = their full name,
+-- gold = the copper you typed, start = time(), ends = time() it ends or false,
+-- days = how long you typed or false, used = portals they've gone through, cost
+-- = what those took in runes, told = you've been told it ended }. For every mage
+-- on this computer; nothing about it goes into a message to other add-ons.
+---------------------------------------------------------------------------
+-- Their key, and their whole name with its realm. nil for only part of a name
+-- (on Forever, no surname): they're an ordinary customer then.
+function Shop.PrepaidKey(name)
+    local who = not ns.IsSecret(name) and type(name) == "string" and ns.Transport.Identity(name)
+    if not who or Shop.HasSurnames() and not who:match("^[^%-]+"):find("%S %S") then return nil end
+    return Shop.PayerKey(who), who
+end
+
+function Shop.PassRuns(pass)
+    return not pass.ends or time() < pass.ends
+end
+
+-- The pass this player has right now, or nil.
+function Shop.PassOf(name)
+    local key = next(ns.db.prepaid) and Shop.PrepaidKey(name)
+    local pass = key and ns.db.prepaid[key]
+    return pass and Shop.PassRuns(pass) and pass or nil
+end
+
+-- The pass that covers this row, or nil: one that runs now, or ran when they
+-- joined and is still on your list. A Finder call is never covered.
+function Shop.Prepaid(entry)
+    if entry.demo or entry.call or entry.src == "CALL" or not next(ns.db.prepaid) then return nil end
+    local address = entry.fullName or entry.name
+    if entry.pass and ns.db.prepaid[Shop.PrepaidKey(address) or ""] == entry.pass then return entry.pass end
+    return Shop.PassOf(address)
+end
+
+-- "Jan 28", with the year when it's far off
+function Shop.PassDay(at)
+    return (date(math.abs(at - time()) > 300 * 86400 and "%b %d, %Y" or "%b %d", at):gsub(" 0", " "))
+end
+
+function Shop.PassEnds(pass)
+    return pass.ends and "until " .. Shop.PassDay(pass.ends - 1) or "with no end date"
+end
+
+function Shop.PassUsed(pass)
+    return pass.used .. (pass.used == 1 and " portal" or " portals")
+end
+
+-- Whether this character can reach them: false for a name without a realm that was saved on another realm.
+function Shop.PassHere(pass)
+    return ns.db.prepaid[Shop.PrepaidKey(pass.who) or ""] == pass
+end
+
+function Shop.PassName(pass)
+    return Shop.PassHere(pass) and actionName(pass.who) or pass.who
+end
+
+-- Saves what you typed in Settings: copper paid, and days or nil for no end
+-- date. The last day counts whole. A pass that still runs keeps its start and its
+-- portals, and so does the one you opened with Edit (its start is `editing`), even
+-- if it has ended since. Any other that has ended starts again now. Your totals don't change: the
+-- payment itself is a trade like any other. Returns true, or false and why not.
+function Shop.SavePrepaid(name, gold, days, editing)
+    local key, who = Shop.PrepaidKey(type(name) == "string" and name:gsub("^%s+", ""):gsub("%s+$", "") or nil)
+    if not key then
+        return false, Shop.HasSurnames() and "Type their first and last name." or "Type their name, with the realm if it isn't yours."
+    end
+    local now, pass = time(), ns.db.prepaid[key]
+    local runs = pass ~= nil and (Shop.PassRuns(pass) or pass.start == editing)
+    local start, ends = runs and pass.start or now, false
+    if days then
+        local day = date("*t", start)
+        ends = time({ year = day.year, month = day.month, day = day.day + days + 1, hour = 0 }) -- midnight by the calendar, clock changes and all
+        if ends <= now then return false, "Those days are already over. To end it now, click Remove." end
+    end
+    if not runs then
+        pass = pass or { who = who }
+        pass.start, pass.used, pass.cost = now, 0, 0
+        ns.db.prepaid[key] = pass
+    end
+    pass.gold, pass.days, pass.ends, pass.told = gold, days or false, ends, nil
+    for _, ticket in pairs(ns.tickets) do
+        if ticket.joined then ticket.pass = Shop.Prepaid(ticket) end -- with you now: this ride is covered
+    end
+    refreshUI()
+    return true
+end
+
+function Shop.RemovePrepaid(pass)
+    for key, entry in pairs(ns.db.prepaid) do
+        if entry == pass then ns.db.prepaid[key] = nil end
+    end
+    refreshUI()
+end
+
+-- Those running first, then by name.
+function Shop.PrepaidList()
+    local list = {}
+    for _, pass in pairs(ns.db.prepaid) do list[#list + 1] = pass end
+    table.sort(list, function(a, b)
+        local x, y = Shop.PassRuns(a), Shop.PassRuns(b)
+        if x ~= y then return x end
+        if a.who ~= b.who then return a.who < b.who end
+        return a.start < b.start
+    end)
+    return list
+end
+
+-- They've gone through: one portal used, and what its rune cost you.
+Shop.charged = {} -- [Stats entry of a cast] = { [pass] = its start } for passes that took it, until its cost is settled
+function Shop.PassRide(pass, cast)
+    local sold = cast and cast.sold
+    pass.used, pass.cost = pass.used + 1, pass.cost + (sold and sold.c or 0)
+    if sold and Shop.charged[sold] then Shop.charged[sold][pass] = pass.start end
+end
+
+-- The bags have shown what a cast really cost: put right in your profit and, in
+-- the same moment, for anyone prepaid who has already gone through it.
+function Shop.CastCost(sold, cost)
+    for pass, start in pairs(Shop.charged[sold] or {}) do
+        if pass.start == start then pass.cost = pass.cost + cost - (sold.c or 0) end
+    end
+    sold.c = cost
+end
+
+-- Every second: says once that a pass has ended. It never renews by itself.
+function Shop.EndPasses()
+    local ended = false
+    for _, pass in pairs(ns.db.prepaid) do
+        if not pass.told and not Shop.PassRuns(pass) then
+            pass.told, ended = true, true
+            local riding = false
+            for _, ticket in pairs(ns.tickets) do
+                riding = riding or ticket.joined and not ticket.travelled and ticket.pass == pass
+            end
+            ns.Print(Shop.PassName(pass) .. "'s prepaid time has ended." .. (riding and " The ride they're on now is still covered." or "")
+                .. " You can renew or remove it in Settings > Prepaid.")
+        end
+    end
+    if ended then refreshUI() end
+end
+
+-- The Send status button, inside the click. Nothing else calls this.
+function Shop.SendPassStatus(pass)
+    local name = Shop.PassName(pass)
+    local text = ns.Format(ns.db.messages.prepaidStatus or "", { name = name, ends = Shop.PassEnds(pass), count = Shop.PassUsed(pass) })
+    if not Shop.PassHere(pass) or not Shop.PassRuns(pass) then
+        ns.Print(name .. (Shop.PassHere(pass) and "'s prepaid time has ended, so nothing was sent." or " is on another realm, so nothing was sent."))
+    elseif not text:find("%S") then
+        ns.Print("Your status whisper is empty. Write one in Settings > Prepaid.")
+    elseif ns.ChatLocked() then
+        ns.Print("The game has locked chat for now, so nothing was sent. Try again in a moment.")
+    else
+        ns.SendChat(text, "WHISPER", name)
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -1442,7 +1613,9 @@ function Shop.OnWhoList()
         local fine, info = pcall(list.GetWhoInfo, i)
         local name = fine and type(info) == "table" and info.fullName
         if type(name) == "string" and not ns.IsSecret(name) then
-            Shop.NoteClass(name, nil, info.filename or Shop.ClassToken(info.classStr))
+            local class = info.filename
+            if ns.IsSecret(class) or type(class) ~= "string" or class == "" then class = Shop.ClassToken(info.classStr) end
+            Shop.NoteClass(name, nil, class)
         end
         if ns.open and type(name) == "string" and not ns.IsSecret(name) then
             ns.whoLevels[shortName(name)] = knownLevel(info.level)
@@ -1570,8 +1743,13 @@ Shop.ordered = {} -- [history key] = time() of their last order, whatever became
 local function takeOrder(entry, order, src)
     local before = entry.order
     Shop.ordered[historyKey(entry.fullName or entry.name)] = time()
-    if not before or entry.back and not entry.hadOrder then entry.orderAt, entry.orderSrc = time(), src end -- when and where they ordered (Shop.KeepOrder)
-    if src == "WHISPER" then entry.orderSrc = src end
+    -- when and where they ordered (Shop.KeepOrder), as their order row would have it: a newer order joins the row
+    -- while it would still be up, and starts a new one after that
+    if not before or entry.back and (not entry.hadOrder or time() - entry.orderAt > (ORDER_FOR[entry.orderSrc] or 180)) then
+        entry.orderAt, entry.orderSrc, entry.hadOrder = time(), src, true
+    elseif src == "WHISPER" then
+        entry.orderSrc = src
+    end
     entry.order = mergeOrder(before, order)
     Shop.WantOrder(entry.fullName or entry.name, order, src)
     if not sameOrder(before, entry.order) then
@@ -2227,6 +2405,20 @@ function Shop.WantFilled(entry, kind, left)
         want.order = (want.order.water or want.order.food) and ns.Match.FinishOrder(want.order) or nil
     end
 end
+-- Their visit is over and they've had what they asked for. Food or water they ordered after
+-- their last tip or filled order, and didn't get, still counts (2.10.0).
+function Shop.Served(ticket)
+    local history, since = historyKey(ticket.fullName or ticket.name), ticket.tradedAt
+    local want = Shop.wants[history]
+    if want and since and want.order and (want.at or 0) <= since then
+        for _, kind in ipairs(ORDER_KINDS) do
+            if (want[kind .. "At"] or 0) <= since then want.order[kind] = nil end
+        end
+        want.at, want.portal, want.dest = nil, nil, nil
+        if Shop.WantedOrder(want) then return end
+    end
+    Shop.wants[history] = nil
+end
 function waterBuyer.want(history, parsed, text, src, asks)
     if ns.Match.ListIn(ns.db.blockedWords, text) then return end
     local want = Shop.wants[history]
@@ -2447,6 +2639,13 @@ function Shop.ClassToken(word)
     end
     local token = word:upper()
     return (MANA_CLASSES[token] or token == "WARRIOR" or token == "ROGUE") and token or nil
+end
+-- The class with this number (a Battle.net friend's character), or nil.
+function Shop.ClassByID(id)
+    if ns.IsSecret(id) or type(id) ~= "number" or not (C_CreatureInfo and C_CreatureInfo.GetClassInfo) then return nil end
+    local ok, info = pcall(C_CreatureInfo.GetClassInfo, id)
+    local class = ok and type(info) == "table" and info.classFile
+    return not ns.IsSecret(class) and type(class) == "string" and class ~= "" and class or nil
 end
 function Shop.NoteClass(address, guid, class)
     if ns.IsSecret(address, class) or type(address) ~= "string" or address == "" then return end
@@ -2956,7 +3155,7 @@ local function gameAccounts(accountID)
     return list
 end
 
--- The character behind a Battle.net whisper: name, full name to invite, guid, class as the game shows it. nil if not exactly one.
+-- The character behind a Battle.net whisper: name, full name to invite, guid, class as the game shows it and its number. nil if not exactly one.
 local function battleNetCharacter(accountID, guid)
     local fits = {}
     for _, game in ipairs(gameAccounts(accountID)) do
@@ -2980,14 +3179,14 @@ local function battleNetCharacter(accountID, guid)
     end
     local name = chosen.characterName
     if sameRealm(chosen) then
-        return name, name, chosen.playerGuid, chosen.className
+        return name, name, chosen.playerGuid, chosen.className, chosen.classID
     end
     local realm = plain(chosen.realmName, "string")
     if ns.db.stripRealm or not realm or realm == "" then
         return nil -- without the realm the invite would go to someone else
     end
     realm = realm:gsub("%s", "")
-    return name, name .. "-" .. realm, chosen.playerGuid, chosen.className
+    return name, name .. "-" .. realm, chosen.playerGuid, chosen.className, chosen.classID
 end
 
 local bnSkipped = {} -- [account ID] = time() of the last "can't invite" line, this session only
@@ -2996,14 +3195,14 @@ function Shop.OnBattleNetWhisper(text, guid, accountID, isMobile)
         or type(accountID) ~= "number" or not C_BattleNet then
         return
     end
-    local ok, name, fullName, playerGuid, className = false, nil, nil, nil, nil
+    local ok, name, fullName, playerGuid, className, classID = false, nil, nil, nil, nil, nil
     if isMobile ~= true then
-        ok, name, fullName, playerGuid, className = pcall(battleNetCharacter, accountID, guid)
+        ok, name, fullName, playerGuid, className, classID = pcall(battleNetCharacter, accountID, guid)
     end
     -- a Battle.net friend is never auto-blocked, even one who whispered while the shop was closed
     if ok and name then
         ns.bnFriends[ns.BlockKey(fullName)] = true
-        Shop.NoteClass(fullName, playerGuid, senderClass(playerGuid) or Shop.ClassToken(className))
+        Shop.NoteClass(fullName, playerGuid, senderClass(playerGuid) or Shop.ClassToken(className) or Shop.ClassByID(classID))
     end
     local intake = shopIntake()
     if not intake and not (ns.onCall and (next(ns.tickets) or ns.queue[1])) then return end
@@ -3230,8 +3429,10 @@ do
         if not sender or peerKey(sender) == peerKey(ns.Transport.UnitAddress("player")) then return end
         local key, history, name, now = peerKey(sender), historyKey(sender), rowName(sender), time()
         Shop.NoteClass(sender, guid)
-        local class = Shop.classSeen[key] or ns.Pst.ClassOf(key)
-            or ns.db.stripRealm and Shop.classSeen[peerKey(shortName(sender))] -- the invite may go to that name here
+        local class, here = Shop.classSeen[key] or ns.Pst.ClassOf(key), peerKey(shortName(sender))
+        local hereClass = ns.db.stripRealm and (Shop.classSeen[here] or ns.Pst.ClassOf(here)) -- the invite may go to that name here
+        if hereClass and ns.db.skipClasses[hereClass] then return end
+        class = class or hereClass or nil
         if Shop.IsBlocked(sender) or class and ns.db.skipClasses[class] or findUnit(sender)
             or ns.tickets[name] or ns.queue[1] or not Shop.RoomFor() or now - (ns.lastTry[history] or -AGAIN) < AGAIN then
             return
@@ -3418,20 +3619,31 @@ local function welcome(ticket)
     end
 
     local db = ns.db
+    local messages = db.messages
+    if Shop.Prepaid(ticket) then -- they've paid: the welcome leaves out the sentence with your starting tip
+        local function unpriced(words)
+            return (words:gsub("[^%.!%?]*%%[Pp][Rr][Ii][Cc][Ee]%%[^%.!%?]*[%.!%?]*", ""):gsub("%s+$", ""))
+        end
+        messages = setmetatable({}, { __index = function(_, key)
+            local own = db.messages[key]
+            local left = unpriced(own)
+            return left == "" and own ~= "" and unpriced(ns.DefaultMessage(key)) or left -- yours was only that sentence
+        end })
+    end
     local target = ticket.fullName or ticket.name
     local cast = openPortal(ticket.dest)
     local left = observePortal(ticket, ticket.unit, cast) and cast.expires - GetTime() or 0
     if left > 30 and db.send.inviteOpen then -- their portal is already up with time to spare
-        tell(ticket.name, target, ns.Format(db.messages.inviteOpen, { destination = ticket.dest, name = ticket.name }),
+        tell(ticket.name, target, ns.Format(messages.inviteOpen, { destination = ticket.dest, name = ticket.name }),
             "open:" .. ticket.dest, nil, "inviteOpen")
     elseif left >= 5 and left <= 30 and db.send.inviteClosing then -- up, but not for long
-        tell(ticket.name, target, ns.Format(db.messages.inviteClosing,
+        tell(ticket.name, target, ns.Format(messages.inviteClosing,
             { destination = ticket.dest, name = ticket.name, seconds = math.floor(left / 5) * 5 }),
             "closing:" .. ticket.dest, nil, "inviteClosing")
     elseif ticket.dest and db.send.invite then
-        tell(ticket.name, target, ns.Format(db.messages.invite, { destination = ticket.dest, name = ticket.name }), nil, nil, "invite")
+        tell(ticket.name, target, ns.Format(messages.invite, { destination = ticket.dest, name = ticket.name }), nil, nil, "invite")
     elseif not ticket.dest and not ticket.forOrder and db.send.inviteNoDest then
-        tell(ticket.name, target, ns.Format(db.messages.inviteNoDest, { name = ticket.name }), nil, nil, "inviteNoDest")
+        tell(ticket.name, target, ns.Format(messages.inviteNoDest, { name = ticket.name }), nil, nil, "inviteNoDest")
     end
     if db.send.stock then
         local stock = Shop.StockText(ticket.class)
@@ -3466,6 +3678,7 @@ function onJoined(ticket, unit) -- declared at the top, for Shop.OnChat
     busyLine.settled(ticket)
     ticket.joined = true
     ticket.joinedAt = time()
+    ticket.pass = Shop.Prepaid(ticket) -- kept for this visit, even if it ends meanwhile
     ticket.busy = nil -- out of their old group after a retry: an ordinary customer from here
     -- hand invites are counted apart, or joins would outnumber invites
     ns.Stats.Funnel(ticket.manual and "handJoined" or "joined")
@@ -3569,16 +3782,19 @@ local function markTravelled(ticket, sure)
     if ticket.call then ns.MageCalls.Travelled(ticket) end
     ns.Stats.Funnel("travelled")
     ns.afkCount = 0
-    if ticket.paid == 0 then
+    local pass = Shop.Prepaid(ticket)
+    if pass then
+        Shop.PassRide(pass, ticket.portal)
+    elseif ticket.paid == 0 then
         freeRide(ticket, true)
         if sure and ns.db.autoBlockNonTippers then Shop.AutoBlockLater(ticket, findUnit(ticket.fullName or ticket.name)) end
     end
-    if ticket.paid == 0 and ns.db.send.unpaid and not ticket.unpaidSent then -- went through without a tip (1.1.9)
+    if ticket.paid == 0 and not pass and ns.db.send.unpaid and not ticket.unpaidSent then -- went through without a tip (1.1.9)
         -- asked UNPAID_WAIT s later, still unpaid, so a trade still settling (its
         -- 1 s fallback) gets in first
         ticket.unpaidSent = true
         C_Timer.After(UNPAID_WAIT, function()
-            if ticket.paid == 0 and ns.db.send.unpaid then
+            if ticket.paid == 0 and ns.db.send.unpaid and not Shop.Prepaid(ticket) then
                 tell(ticket.name, ticket.fullName or ticket.name,
                     ns.Format(ns.db.messages.unpaid, { destination = ticket.dest, name = ticket.name }), nil, nil, "unpaid")
             end
@@ -3588,7 +3804,7 @@ local function markTravelled(ticket, sure)
         tell(ticket.name, ticket.fullName or ticket.name,
             ns.Format(ns.db.messages.farewell, { destination = ticket.dest, name = ticket.name }), nil, nil, "farewell")
     end
-    ns.Print(ticket.name .. " went through" .. (ticket.paid > 0 and "." or " without tipping."))
+    ns.Print(ticket.name .. " went through" .. (pass and " (prepaid)." or ticket.paid > 0 and "." or " without tipping."))
 end
 
 -- A buyer receipt can settle a ticket between shop ticks or after disband.
@@ -3719,6 +3935,7 @@ local function onTick()
         end
     end
     if ns.MageCalls then ns.MageCalls.Tick() end
+    Shop.EndPasses() -- before anything reads who's prepaid this second
     Shop.DrainQueue() -- also drops anyone who has waited too long
     Shop.ExpireOrders() -- old food and water order rows; nothing else about orders runs from a timer
     ns.Pst.Tick() -- short replies' rows
@@ -3770,6 +3987,7 @@ function Shop.TipExempt(ticket, unit)
     if ticket.demo then return "demo" end
     if ticket.call or ticket.src == "CALL" then return "call" end
     if ticket.forOrder then return "order" end
+    if Shop.Prepaid(ticket) then return "prepaid" end
     if ticket.manual then return "manual" end
     if ns.bnFriends[ns.BlockKey(ticket.fullName or ticket.name)] then return "friend" end
     local function yes(fn, ...)
@@ -3964,6 +4182,7 @@ local function completeTrade(current)
         return
     end
 
+    if ticket and (money > 0 or next(changed)) then ticket.tradedAt = time() end -- Shop.Served
     if ticket then -- a trade needs them right next to you
         ticket.zoneDone, ticket.away = true, nil
         arrived(ticket)
@@ -3995,7 +4214,8 @@ local function completeTrade(current)
         end
         ns.Print(string.format("%s tipped |cffffd100%s|r. Today: |cffffd100%s|r.", name, ns.Money(money),
             ns.Money((ns.Stats.Today()))))
-    elseif ticket and ns.db.send.noTip and not ticket.noTipSent and not (ticket.forOrder and not ticket.dest) then
+    elseif ticket and ns.db.send.noTip and not ticket.noTipSent and not (ticket.forOrder and not ticket.dest)
+        and not Shop.Prepaid(ticket) then
         ticket.noTipSent = tell(name, target, ns.Format(ns.db.messages.noTip, { destination = ticket.dest, name = name }), nil, nil, "noTip")
     end
     refreshUI()
@@ -5044,6 +5264,7 @@ local function onSpellcast(unit, _, spellID)
         end
         Shop.RunesAfterCast(cast)
         local portal = recordPortal(key)
+        portal.sold = cast -- what its rune cost, for a prepaid customer's list
         ns.afkCount = 0
         for _, ticket in pairs(ns.tickets) do
             if ticket.joined and (not ticket.dest or ticket.dest == key)
@@ -6045,7 +6266,9 @@ function Shop.RunesAfterCast(cast)
         return -- no start seen, or no bags to read
     end
     local castAt, shopping, talents = GetTime(), atMerchant, R.talents
+    if cast then Shop.charged[cast] = {} end
     C_Timer.After(2, function()
+        if cast then C_Timer.After(0, function() Shop.charged[cast] = nil end) end -- settled below, one way or the other
         local count = Shop.RuneCount()
         -- a talent change meanwhile: this cast says nothing about the talents
         -- now, so it can't make portals free, and a rune it used doesn't undo
@@ -6064,7 +6287,7 @@ function Shop.RunesAfterCast(cast)
                 R.changed()
             end
             if cast then
-                cast.c = 0 -- no rune went, whatever the talents are now
+                Shop.CastCost(cast, 0) -- no rune went, whatever the talents are now
             end
         else
             if not stale then
@@ -6079,7 +6302,7 @@ function Shop.RunesAfterCast(cast)
                     ns.Print("That portal used a rune, so rune warnings and rune costs are back on.")
                 end
                 if cast then
-                    cast.c = ns.db.runeCost or 0
+                    Shop.CastCost(cast, ns.db.runeCost or 0)
                 end
                 R.changed()
             end

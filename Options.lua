@@ -916,6 +916,133 @@ local function buildGoods(page)
 end
 
 ---------------------------------------------------------------------------
+-- Prepaid customers (2.10.0): marking one, and how each deal is going
+---------------------------------------------------------------------------
+local draft = {} -- what's typed so far: name, gold and days as text, forever; editing = the start of the pass being edited
+
+-- From a customer's row: the page with their name, and their pass if they have one, filled in.
+function Options.Prepaid(entry)
+    local pass = ns.Shop.Prepaid(entry)
+    draft = Options.PassDraft(pass, entry.fullName or entry.name, true)
+    Options.Toggle("prepaid")
+end
+
+function Options.PassDraft(pass, name, editing)
+    if not pass then return { name = name, days = "30" } end
+    return { name = ns.Shop.PassName(pass), gold = ns.Money(pass.gold), days = tostring(pass.days or 30), forever = not pass.days,
+        editing = editing and pass.start or nil }
+end
+
+-- "500", "1,500g" or "1g 50s" -> copper; a bare number is gold here. nil for anything
+-- else, and for what could be read two ways: "1,50", or "1.500" for fifteen hundred.
+function Options.GoldTyped(words)
+    words = (words or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    local whole, unit = words:match("^(%d%d?%d?[%s,]%d%d%d[%d%s,]*)(%s*g?)$")
+    if whole then
+        whole = whole:gsub("%s+$", "")
+        for group in whole:gsub("^%d+", "", 1):gmatch("[%s,]+%d*") do
+            if not group:match("^[%s,]%d%d%d$") then return nil end
+        end
+        words = whole:gsub("[%s,]", "") .. unit
+    end
+    if words:find(",", 1, true) or words:find("%d%s+%d") or words:find("%.%d%d%d") then return nil end
+    words = words:gsub("%s", "")
+    local gold = tonumber(words:match("^(%d+%.?%d*)g?$"))
+    if gold then
+        gold = math.floor(gold * 10000 + 0.5)
+    elseif words ~= "" and words:gsub("%d+[gsc]", "") == "" then
+        gold = ns.ParseMoney(words)
+    end
+    return gold and gold <= 1e11 and gold or nil
+end
+
+local function buildPrepaid(page)
+    local Shop = ns.Shop
+    if not draft.days then draft.days = "30" end
+
+    heading(page, "Mark someone as prepaid")
+    note(page, "For someone who paid you up front for unlimited portals. They get no tip reminders and aren't counted as non-tippers. Your block list, runes, room and waiting list apply as usual, and they still have to ask. It covers that one character, on all your mages on this computer, and not On call rides. Other players' add-ons are never told.", true)
+    field(page, Shop.HasSurnames() and "Their first and last name" or "Their name (with -Realm if it isn't yours)", 0.5, function() return draft.name end,
+        function(value) draft.name = value end, true)
+    field(page, "Gold they paid", 0.25, function() return draft.gold end, function(value) draft.gold = value end, true)
+    field(page, "Days it lasts", 0.25, function() return draft.days end, function(value) draft.days = value end, true)
+    check(page, "No end date", draft, "forever", 0.5)
+    local said
+    button(page, "Save", 100, function()
+        local gold, days = Options.GoldTyped(draft.gold), tonumber((draft.days or ""):match("^%s*(%d+)%s*$"))
+        local problem
+        if not gold then
+            problem = "Type the gold they paid, like 500 or 1,500."
+        elseif not draft.forever and not (days and days >= 1 and days <= 3650) then
+            problem = "Type how many days it lasts, like 30, or tick No end date."
+        else
+            local saved, why = Shop.SavePrepaid(draft.name, gold, not draft.forever and days or nil, draft.editing)
+            problem = not saved and why
+        end
+        if problem then
+            said:SetText("|cffff8040" .. problem .. "|r")
+            reflow(page)
+            return
+        end
+        draft = {}
+        Options.Select("prepaid", true)
+    end)
+    button(page, "Clear", 80, function()
+        draft = {}
+        Options.Select("prepaid", true)
+    end)
+    said = note(page, " ")
+    note(page, "The gold is only for the list below. It isn't added to your tips or the leaderboard: a trade is saved when it happens, as usual while your shop is open, and a payment by mail isn't.", true)
+
+    heading(page, "Your prepaid customers")
+    local list = Shop.PrepaidList()
+    if #list == 0 then
+        note(page, "Nobody yet. Fill in the boxes above, or left-click where someone in your group is going on the bar and choose Mark as prepaid.", true)
+    end
+    for _, pass in ipairs(list) do
+        local runs, here = Shop.PassRuns(pass), Shop.PassHere(pass)
+        local left = pass.gold - pass.cost
+        note(page, string.format("|cffffffff%s|r  %s%s\nPaid |cffffd100%s|r. %s used, runes cost %s, |cffffd100%s%s|r left after runes.", Shop.PassName(pass),
+            Shop.PassDay(pass.start) .. (pass.ends and " to " .. Shop.PassDay(pass.ends - 1) or ", no end date"),
+            not runs and "  |cffff8040ended|r" or here and "" or "  |cff9d9d9don another realm|r",
+            ns.Money(pass.gold), Shop.PassUsed(pass), ns.Money(pass.cost), left < 0 and "-" or "", ns.Money(math.abs(left))))
+        if here then
+            button(page, runs and "Edit" or "Renew", 70, function()
+                draft = Options.PassDraft(pass, nil, runs)
+                Options.Select("prepaid")
+            end)
+        end
+        if here and runs then
+            button(page, "Send status", 100, function() Shop.SendPassStatus(pass) end)
+        end
+        button(page, "Remove", 80, function()
+            StaticPopupDialogs["WOOTYPORTALS_PREPAID"] = {
+                text = "Remove %s from your prepaid list? They're an ordinary customer from now on, and their count is deleted.",
+                button1 = "Remove",
+                button2 = "Cancel",
+                OnAccept = function()
+                    Shop.RemovePrepaid(pass)
+                    Options.Select("prepaid", true)
+                end,
+                timeout = 0,
+                whileDead = true,
+                hideOnEscape = true,
+            }
+            StaticPopup_Show("WOOTYPORTALS_PREPAID", Shop.PassName(pass))
+        end)
+        newLine(page, 14)
+    end
+    if #list > 0 then
+        note(page, "A portal counts once they've gone through it, at what its rune cost you. Edit keeps the start date and the count. Renew starts again from today at 0. If they pay again before it ends, click Edit and add the new gold and days to the old ones. Nothing renews by itself.", true)
+    end
+
+    heading(page, "Send status")
+    note(page, "The whisper a click on Send status sends them. |cff69ccf0%ends%|r is \"until Jan 28\" or \"with no end date\", |cff69ccf0%count%|r is \"14 portals\" and |cff69ccf0%name%|r is their name.", true)
+    messageField(page, "prepaidStatus")
+    finish(page)
+end
+
+---------------------------------------------------------------------------
 -- Stats and activity: one block of text each, rewritten whenever shown
 ---------------------------------------------------------------------------
 local function textPage(page, render, buttons)
@@ -1394,7 +1521,7 @@ local function buildStats(page)
         { "Block non-tippers", 140, function()
             local waiting = 0
             for _, entry in ipairs(ns.Shop.NonTippers()) do
-                if not entry.blocked then
+                if not entry.blocked and not entry.spared then
                     waiting = waiting + 1
                 end
             end
@@ -1936,6 +2063,7 @@ local TABS = {
     { "targeting", "Targeting", buildTargeting },
     { "messages", "Messages", buildMessages, true }, -- rebuilt each time: lists the channels you are in
     { "goods", "Food & Water", buildGoods, true }, -- rebuilt each time: depends on the bags
+    { "prepaid", "Prepaid", buildPrepaid, true }, -- rebuilt each time: one block per customer
     { "cities", "Cities", buildCities },
     { "stats", "Stats", buildStats },
     { "board", "Leaderboard", buildBoard },

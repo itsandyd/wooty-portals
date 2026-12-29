@@ -2,13 +2,21 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.9.1"
+ns.VERSION = "2.10.0"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.10.0",
+        { mage = {
+            text = "New Prepaid tab, for customers who paid you up front for unlimited portals. To add someone, open Settings > Prepaid and type their full name, the gold they paid and how many days it lasts, then click Save. If they're in your group, you can left-click where they're going on the bar and choose Mark as prepaid. They get a Prepaid tag and no tip reminders. They still have to ask, and your block list, room, waiting list and runes apply as usual. The tab shows the portals they've used, what the runes cost you and the gold left after that. The gold you type isn't added to your tips. Wooty tells you once when someone's time ends, and nothing renews by itself. Send status whispers them their end date and count, only when you click it. It stays on your computer: other players' add-ons are never told.",
+            button = "Open Prepaid", open = function() ns.Options.Toggle("prepaid") end,
+          } },
+        { mage = "Fixed for people who invite you while you're in a group: food or water they order while your invite is waiting is no longer forgotten, and an order they make after tipping is usually kept. And two more ways the game tells Wooty someone's class now count, so a class you skip gets fewer invites by mistake." },
+    },
     {
         version = "2.9.1",
         { mage = {
@@ -433,6 +441,7 @@ local DEFAULTS = {
     blockedPlayers = "", -- the old comma list; InitDB moves it into blocked
     blocked = {}, -- [lowercase name, no realm] = { name = as typed, at = time(), reason = text }
     recruited = {}, -- [Transport.Key(customer)] = true after the one-time thank-you went out
+    prepaid = {}, -- [full name and realm] = someone who paid up front (Shop.SavePrepaid, 2.10.0): never sent to anyone's add-on
     freeRides = {}, -- [lowercase name] = { name, n = portals taken without a tip, last = time() }: shown, never acted on
 
     maxTickets = 4,
@@ -505,6 +514,7 @@ local DEFAULTS = {
         busy = "No worries if you found a mage! If not, leave your group and I'll invite you again.",
         queued = "My party's full right now. You're next in line, I'll invite you as soon as a spot opens.",
         stock = "I also have %stock% if you need any. Pay what you like, just ask!",
+        prepaidStatus = "You're prepaid %ends%. %count% so far!", -- the Send status button (2.10.0)
         whereTo = "Where to?", -- a right-click on a row's "where to?" (2.8.0)
         order = "Sure! I have %stock%. I'm in %location%, trade me when you're here.",
         promo = "Add your optional customer message here.",
@@ -691,6 +701,12 @@ function ns.InitDB()
     end
     if ns.Match and ns.Match.SetCustom then
         ns.Match.SetCustom(ns.db)
+    end
+    for key, pass in pairs(ns.db.prepaid) do -- only whole records: the list and the rides count on every field
+        if type(pass) ~= "table" or type(pass.who) ~= "string" or type(pass.start) ~= "number" or type(pass.gold) ~= "number"
+            or type(pass.used) ~= "number" or type(pass.cost) ~= "number" or pass.ends and type(pass.ends) ~= "number" then
+            ns.db.prepaid[key] = nil
+        end
     end
     -- a non-tipper not seen for 90 days is forgotten
     for key, entry in pairs(ns.db.freeRides) do
@@ -1054,6 +1070,8 @@ function ns.Format(text, values)
         stock = values.stock or "",
         portals = values.portals or "",
         seconds = values.seconds or "",
+        ends = values.ends, -- "until Jan 28" and "14 portals": only in a prepaid customer's status
+        count = values.count,
         price = ns.Money(ns.db.portalPrice or 0),
     }
     return (text:gsub("%%(%a+)%%", function(key)
