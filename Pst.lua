@@ -98,6 +98,15 @@ function Pst.Invited(who)
     refresh()
 end
 
+-- Their invite came to nothing: the row they had before it is back, as old as it was (2.9.1).
+function Pst.Restore(entry)
+    local key = ns.Shop.PeerKey(entry.fullName)
+    if not rows[key] and Pst.Allowed(entry) then
+        rows[key], entry.movedTo = entry, nil
+        refresh()
+    end
+end
+
 function Pst.Clear()
     if next(rows) then
         for key in pairs(rows) do rows[key] = nil end

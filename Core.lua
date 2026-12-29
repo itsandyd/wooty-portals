@@ -2,13 +2,21 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.9.0"
+ns.VERSION = "2.9.1"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.9.1",
+        { mage = {
+            text = "While your shop is open, someone who tries to invite you while you're already in a group now gets one invite from you. If they asked for a city, food or water in the last 3 minutes, that's kept. Nothing happens if you've blocked them, there's no room, others are waiting, you're out of runes, you aren't the leader or Wooty sent them an invite in the last minute. The same goes if you only invite people who name a destination and they haven't. If they're still in their own group, the invite fails and Wooty doesn't try again. The game doesn't say what class they are, so a class you skip is only left out if Wooty has already seen theirs, in chat for example. It's on for everyone. To turn it off, untick Invite people who invite me while I'm in a group in Settings > Targeting.",
+            button = "Targeting settings", open = function() ns.Options.Toggle("targeting") end,
+          } },
+        { mage = "Fixed: after \"pst\", a request to join or an invite of their own lets someone in automatically, a message with one of your ignored words in it no longer gets a reply or an order row before they've joined." },
+    },
     {
         version = "2.9.0",
         { mage = {
@@ -465,6 +473,7 @@ local DEFAULTS = {
     pstRows = true, -- a short reply to your advert ("pst", "me pls") gets a row with an Invite button (2.8.0)
     pstInvite = true, -- a clear one ("pst", "me pls", not "yes") is invited as if they'd whispered "inv" (2.9.0)
     joinRequests = true, -- someone who asks to join your group while the shop is open is accepted (2.9.0)
+    inviteBack = true, -- someone who invites you while you're in a group gets an invite from you, if there's room (2.9.1)
     orders = true, -- "wtb 2 stacks water" in chat: a button on their row opens a trade, a second click puts it in
     inviteOrders = false, -- invite someone who orders food or water (no portal) as you would a portal buyer
     adRepeat = false, -- post the advert again on the next key press once adRepeatEvery has passed

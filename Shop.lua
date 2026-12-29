@@ -162,6 +162,7 @@ function Shop.SetOpen(open)
             for name, ticket in pairs(ns.tickets) do
                 if not ticket.joined and not ticket.call and ticket.paid == 0 then
                     ns.tickets[name] = nil
+                    if ticket.hadHeld then Shop.CountHeld(ticket) end
                     Shop.SettleBusyLine(ticket) -- no retry answer is coming for it now
                 end
             end
@@ -170,7 +171,7 @@ function Shop.SetOpen(open)
         end
         Shop.ClearHeld() -- where? rows go, counted as skipped
         ns.Pst.Clear()
-        ns.recentAsk, ns.invitedBy = {}, nil
+        ns.recentAsk, ns.invitedBy, Shop.wants = {}, nil, {}
         ns.whoLevels = {}
         if not ns.onCall then ns.Print("The portal shop is |cffff4040closed|r.") end
     end
@@ -458,6 +459,12 @@ function Shop.CloseTicket(ticket, reason)
     end
     if not awaitingArrival then Shop.CountNoShow(ticket) end
     if ticket.auto and not ticket.joined and reason ~= "removed" then Shop.KeepOrder(ticket) end
+    if ticket.joined and (ticket.travelled or ticket.portal or ticket.filled or ticket.paid > 0) then
+        Shop.wants[historyKey(ticket.fullName or ticket.name)] = nil -- they've had what they asked for
+    elseif ticket.back and reason == "busy" then
+        Shop.BackFailed(ticket)
+    end
+    if ticket.hadHeld then Shop.CountHeld(ticket) end
     if reason == "expired" then
         ns.Print(ticket.name .. " never accepted the invite.")
     elseif reason == "declined" then
@@ -1424,7 +1431,7 @@ end
 -- and the answer to a where? row's /who
 function Shop.OnWhoList()
     local list = C_FriendList
-    if not (ns.open and list and list.GetNumWhoResults and list.GetWhoInfo) then
+    if not (list and list.GetNumWhoResults and list.GetWhoInfo) then
         return
     end
     local ok, count = pcall(list.GetNumWhoResults)
@@ -1435,10 +1442,13 @@ function Shop.OnWhoList()
         local fine, info = pcall(list.GetWhoInfo, i)
         local name = fine and type(info) == "table" and info.fullName
         if type(name) == "string" and not ns.IsSecret(name) then
+            Shop.NoteClass(name, nil, info.filename or Shop.ClassToken(info.classStr))
+        end
+        if ns.open and type(name) == "string" and not ns.IsSecret(name) then
             ns.whoLevels[shortName(name)] = knownLevel(info.level)
         end
     end
-    if ns.ReadWhere then ns.ReadWhere() end -- a where? row's answer, with the levels already in
+    if ns.open and ns.ReadWhere then ns.ReadWhere() end -- a where? row's answer, with the levels already in
 end
 
 -- Bag slots with a full stack of this kind that's ticked to sell and that
@@ -1560,9 +1570,10 @@ Shop.ordered = {} -- [history key] = time() of their last order, whatever became
 local function takeOrder(entry, order, src)
     local before = entry.order
     Shop.ordered[historyKey(entry.fullName or entry.name)] = time()
-    if not before then entry.orderAt, entry.orderSrc = time(), src end -- when and where they ordered (Shop.KeepOrder)
+    if not before or entry.back and not entry.hadOrder then entry.orderAt, entry.orderSrc = time(), src end -- when and where they ordered (Shop.KeepOrder)
     if src == "WHISPER" then entry.orderSrc = src end
     entry.order = mergeOrder(before, order)
+    Shop.WantOrder(entry.fullName or entry.name, order, src)
     if not sameOrder(before, entry.order) then
         ns.Print(orderLine(entry))
         refreshUI()
@@ -1573,6 +1584,8 @@ local function takeOrder(entry, order, src)
             local ok, sent = pcall(tell, entry.name, entry.fullName or entry.name,
                 ns.Format(ns.db.messages.order, { stock = stock, name = entry.name }))
             entry.order.told = ok and sent
+            local want = Shop.wants[historyKey(entry.fullName or entry.name)]
+            if want and want.order then want.order.told = entry.order.told end
         end
     end
 end
@@ -1588,6 +1601,7 @@ local function orderRow(name, sender, class, src, text, order, quiet) -- quiet: 
         end
         if count >= ORDERS_MAX then
             Shop.ordered[historyKey(sender)] = time()
+            Shop.WantOrder(sender, order, src)
             return nil
         end
         entry = { name = name, fullName = sender, class = class, src = src, message = text, created = time(), paid = 0,
@@ -1679,6 +1693,20 @@ do
 
     function Shop.SettleHeld(entry)
         if entry then dropHeld(entry, "unknown_origin") end
+    end
+
+    -- Their row goes for an invite that may come to nothing (Shop.InvitedInGroup):
+    -- the request is counted when that ticket ends, unless the row is put back.
+    function Shop.TakeHeld(entry)
+        ns.held[entry.name] = nil
+        if whoAsk and whoAsk.entry == entry then whoAsk.cancelled = true end
+    end
+    function Shop.CountHeld(ticket)
+        local entry = ticket.hadHeld
+        ticket.hadHeld = nil
+        if entry then
+            ns.Stats.Request({ src = entry.src, d = entry.dest, r = "unknown_origin", n = entry.name, c = entry.class })
+        end
     end
 
     function Shop.ClearHeld()
@@ -2167,6 +2195,54 @@ function waterBuyer.hear(history, entry, parsed, text, src, asks)
         refreshUI()
     end
 end
+
+-- What someone asked for in the last ASK_FOR seconds, by history key, so that
+-- inviting them back keeps it (Shop.InvitedInGroup, 2.9.1). Nothing else reads it.
+-- { at = when they last asked for a portal, portal, dest, destAt, src, message,
+-- order, orderAt, orderSrc, waterAt, foodAt, n = lines so far }. The newest line
+-- counts, as it does on a customer's row.
+Shop.wants = {}
+function Shop.WantOrder(address, order, src)
+    local history, now = historyKey(address), time()
+    local want = Shop.wants[history] or {}
+    Shop.wants[history] = want
+    want.order = mergeOrder(Shop.WantedOrder(want) or order, order) -- a copy, whatever becomes of their row
+    want.orderAt, want.orderSrc, want.n = now, src, (want.n or 0) + 1
+    want.waterAt, want.foodAt = order.water and now or want.waterAt, order.food and now or want.foodAt
+end
+-- What they ordered in the last ASK_FOR seconds and haven't had, each kind by its own time, or nil.
+function Shop.WantedOrder(want)
+    local order = want.order
+    if not order then return nil end
+    for _, kind in ipairs(ORDER_KINDS) do
+        if order[kind] and time() - (want[kind .. "At"] or 0) > ASK_FOR then order[kind] = nil end
+    end
+    want.order = (order.water or order.food) and ns.Match.FinishOrder(order) or nil
+    return want.order
+end
+function Shop.WantFilled(entry, kind, left)
+    local want = Shop.wants[historyKey(entry.fullName or entry.name)]
+    if want and want.order and want.order[kind] then
+        want.order[kind] = left
+        want.order = (want.order.water or want.order.food) and ns.Match.FinishOrder(want.order) or nil
+    end
+end
+function waterBuyer.want(history, parsed, text, src, asks)
+    if ns.Match.ListIn(ns.db.blockedWords, text) then return end
+    local want = Shop.wants[history]
+    if waterBuyer.takesBack(parsed, text) then
+        if want then want.at, want.portal, want.dest, want.n = nil, nil, nil, (want.n or 0) + 1 end
+    elseif asks and not Shop.WaterHere(parsed, text, src) then
+        want = want or {}
+        Shop.wants[history] = want
+        if want.at and time() - want.at > ASK_FOR then want.portal, want.dest = nil, nil end
+        want.at, want.src, want.message, want.n = time(), src, text, (want.n or 0) + 1
+        want.portal = want.portal or parsed.service or parsed.dest ~= nil or waterBuyer.always(text, src) and true or nil
+        if parsed.dest or parsed.placeDest or parsed.unknownDest then -- a city you don't sell, or are in: none
+            want.dest, want.destAt = parsed.dest and ns.DestEnabled(parsed.dest) and parsed.dest ~= ns.MyCity() and parsed.dest or nil, time()
+        end
+    end
+end
 function Shop.AskedPortal(entry)
     return entry and waterBuyer.asked[historyKey(entry.fullName or entry.name)] or false
 end
@@ -2357,6 +2433,30 @@ end
 
 Shop.SenderClass = senderClass
 
+-- Every class the game has told Wooty since login: any chat line it hears, even
+-- with the shop closed, a request to join, the group, the Who list. Only read
+-- for someone who invites you while you're in a group (2.9.1).
+Shop.classSeen = {} -- [peerKey] = class
+-- "Mage", in the client's language, as the game's own word for the class, or nil.
+function Shop.ClassToken(word)
+    if ns.IsSecret(word) or type(word) ~= "string" then return nil end
+    for _, names in ipairs({ LOCALIZED_CLASS_NAMES_MALE or {}, LOCALIZED_CLASS_NAMES_FEMALE or {} }) do
+        for token, name in pairs(names) do
+            if name == word then return token end
+        end
+    end
+    local token = word:upper()
+    return (MANA_CLASSES[token] or token == "WARRIOR" or token == "ROGUE") and token or nil
+end
+function Shop.NoteClass(address, guid, class)
+    if ns.IsSecret(address, class) or type(address) ~= "string" or address == "" then return end
+    local key = peerKey(address)
+    if not Shop.classSeen[key] then
+        class = class or senderClass(guid)
+        if type(class) == "string" and class ~= "" then Shop.classSeen[key] = class end
+    end
+end
+
 -- Whether you skip any class, so that a player's matters.
 function Shop.SkipsAny()
     for _, skipped in pairs(ns.db.skipClasses) do
@@ -2438,6 +2538,9 @@ function Shop.OnChat(event, text, sender, ...)
     end
     if not intake and (not ticket or ticket.src == "CALL" or Shop.IsBlocked(name)) then return end
     if src == "WHISPER" and landingWhisper(key, text) then return end
+    if ticket and ticket.auto and not ticket.joined and ns.Match.ListIn(ns.db.blockedWords, text) then
+        return -- let in automatically and not here yet: a line with an ignored word is still ignored (2.9.1)
+    end
     local close = closeChat(src)
     local said = text -- as they typed it, for their row and the log
     if src == "PARTY" then text = waterBuyer.partyLine(text) end
@@ -2470,6 +2573,7 @@ function Shop.OnChat(event, text, sender, ...)
             wantedDest, ticket.named = false, true -- its invites go on as 2.7.0's did (roomForTicket)
         end
         waterBuyer.hear(history, ticket, parsed, text, src, Shop.NoteAsk(history, src, name, text, parsed, isRequest))
+        waterBuyer.want(history, parsed, text, src, isRequest or wantedDest)
         if ticket.auto and not wantedDest and not ticket.travelled and waterBuyer.takesBack(parsed, text) then
             -- "water only pls", "no port, just water": no portal after all, whatever they said since they got in (2.9.0)
             ticket.portalRequested, ticket.dest, ticket.portal = nil, nil, nil
@@ -2540,6 +2644,7 @@ function Shop.OnChat(event, text, sender, ...)
     local allow, code, reason, isRequest = ns.Match.Decide(parsed, src, environment(name, text, class, level))
     local asks = Shop.NoteAsk(history, src, name, text, parsed, isRequest)
     waterBuyer.hear(history, nil, parsed, text, src, asks)
+    if not whereHere[name] then waterBuyer.want(history, parsed, text, src, isRequest) end -- a where? row's line read again isn't new
     if isRequest then ns.Pst.Drop(sender) end -- a real request now: its short reply's row goes
     -- just "pst" after your advert: from here on it's a whispered "inv" (2.9.0). Only a row when you need a
     -- destination, they've said what they want (Shop.HasAsked), you can't invite them right now (no room, others
@@ -2550,6 +2655,8 @@ function Shop.OnChat(event, text, sender, ...)
         allow, code, reason = ns.Match.Decide({ service = true }, src, environment(name, text, class))
         if allow and Shop.HasAsked(sender) then
             allow = false
+        elseif allow and Shop.BackTried(history) then -- just invited for inviting you: never a second one for "pst" (2.9.1)
+            allow, ns.heldOff[history] = false, nil
         elseif allow and not class and Shop.SkipsAny() then
             allow, again = false, { n = 3 + select("#", ...), event, text, sender, ... }
         elseif allow and (not Shop.RoomFor() or ns.queue[1]) then
@@ -2849,7 +2956,7 @@ local function gameAccounts(accountID)
     return list
 end
 
--- The character behind a Battle.net whisper: name, full name to invite, guid. nil if not exactly one.
+-- The character behind a Battle.net whisper: name, full name to invite, guid, class as the game shows it. nil if not exactly one.
 local function battleNetCharacter(accountID, guid)
     local fits = {}
     for _, game in ipairs(gameAccounts(accountID)) do
@@ -2873,13 +2980,14 @@ local function battleNetCharacter(accountID, guid)
     end
     local name = chosen.characterName
     if sameRealm(chosen) then
-        return name, name, chosen.playerGuid
+        return name, name, chosen.playerGuid, chosen.className
     end
     local realm = plain(chosen.realmName, "string")
     if ns.db.stripRealm or not realm or realm == "" then
         return nil -- without the realm the invite would go to someone else
     end
-    return name, name .. "-" .. realm:gsub("%s", ""), chosen.playerGuid
+    realm = realm:gsub("%s", "")
+    return name, name .. "-" .. realm, chosen.playerGuid, chosen.className
 end
 
 local bnSkipped = {} -- [account ID] = time() of the last "can't invite" line, this session only
@@ -2888,12 +2996,15 @@ function Shop.OnBattleNetWhisper(text, guid, accountID, isMobile)
         or type(accountID) ~= "number" or not C_BattleNet then
         return
     end
-    local ok, name, fullName, playerGuid = false, nil, nil, nil
+    local ok, name, fullName, playerGuid, className = false, nil, nil, nil, nil
     if isMobile ~= true then
-        ok, name, fullName, playerGuid = pcall(battleNetCharacter, accountID, guid)
+        ok, name, fullName, playerGuid, className = pcall(battleNetCharacter, accountID, guid)
     end
     -- a Battle.net friend is never auto-blocked, even one who whispered while the shop was closed
-    if ok and name then ns.bnFriends[ns.BlockKey(fullName)] = true end
+    if ok and name then
+        ns.bnFriends[ns.BlockKey(fullName)] = true
+        Shop.NoteClass(fullName, playerGuid, senderClass(playerGuid) or Shop.ClassToken(className))
+    end
     local intake = shopIntake()
     if not intake and not (ns.onCall and (next(ns.tickets) or ns.queue[1])) then return end
     if ok and name then
@@ -2964,6 +3075,12 @@ do
         return false
     end
 
+    -- Whether every name here has a surname, as on Forever.
+    function Shop.HasSurnames()
+        return RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() or WOW_PROJECT_CAMELOT and WOW_PROJECT_ID == WOW_PROJECT_CAMELOT
+            or GetBuildInfo and select(4, GetBuildInfo()) == 16001
+    end
+
     -- Who asks, as chat names them: name, class; nil until the game can say. On
     -- Forever every name has a surname, before any hyphen and realm ("First
     -- Last-Some Realm"), and the block list needs the whole name. If the
@@ -2982,8 +3099,7 @@ do
         local whole, realm = name:match("^([^%-]+)%-?(.*)$")
         if not whole then return nil end
         if second == "" or squash(second) == squash(mine) then second = nil end -- a realm that's yours says nothing
-        if RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() or WOW_PROJECT_CAMELOT and WOW_PROJECT_ID == WOW_PROJECT_CAMELOT
-            or GetBuildInfo and select(4, GetBuildInfo()) == 16001 then
+        if Shop.HasSurnames() then
             local both = first:find("%S %S")
             if whole:find("%S %S") then
                 return not (both and first ~= whole) and name or nil, class -- the two disagree: not certain
@@ -3016,6 +3132,7 @@ do
         local sender, class = whoAsks(given, guid)
         if not sender then return nil end
         local name, key = rowName(sender), historyKey(sender)
+        Shop.NoteClass(sender, nil, class)
         local ticket = ns.tickets[name]
         -- Only someone with no row, or invited automatically and with no city since: a row you've had a hand in
         -- is yours to finish. A ticket holds its own spot; nobody jumps the waiting list or is put on it.
@@ -3062,6 +3179,87 @@ do
             if pending() ~= id then closeWindow(id) end
             C_Timer.After(0, Shop.CheckJoin) -- the next one, or this one's window if it came up after our answer
         end
+    end
+end
+
+---------------------------------------------------------------------------
+-- Someone who invites you while you're in a group (2.9.1). The game only
+-- prints a line. While the shop is open they get one invite back if they can
+-- have it right then; otherwise nothing happens. Never someone you've blocked,
+-- or in a class you skip: the line doesn't tell their class, so only if the game
+-- has told Wooty since login. Players can't write this line: what they say
+-- never comes as a system message.
+---------------------------------------------------------------------------
+do
+    local AGAIN = 60 -- seconds from any invite Wooty sent them before inviting you gets them another
+    local backAt = {} -- [history key] = time() of the last invite sent for this
+
+    function Shop.BackTried(history)
+        return backAt[history] ~= nil and time() - backAt[history] < AGAIN
+    end
+
+    -- Who the line names, from the client's own words, in any language: the
+    -- link's name, with its realm if it says one. nil for only part of a name.
+    local function whoInvited(message)
+        local format = ERR_INVITED_ALREADY_IN_GROUP_SS
+        if type(format) ~= "string" or not format:find("|Hplayer:%s|h[%s]|h", 1, true) then return end
+        local pattern = format:gsub("[%^%$%(%)%.%[%]%*%+%-%?%%]", "%%%0"):gsub("%%%%s", "([^|%%[%%]]+)")
+        local link, shown = message:match("^" .. pattern .. "$")
+        if not link then return end
+        local first, realm = link:match("^([^%-:]+)(%-?[^:]*)")
+        if first and Shop.HasSurnames() and not first:find("%S %S") then -- maybe only what's shown has the surname
+            first = shown:match("^([^ ]+) [^ %-]") == first and shown:match("^[^%-]+") or nil
+        end
+        return first and first .. (realm ~= "" and realm or shown:match("%-.*$") or "")
+    end
+
+    -- They're still in their own group: nothing more happens, so a "yes" or
+    -- "where?" row they had before is back, unless they've asked for something since.
+    function Shop.BackFailed(ticket)
+        local history = historyKey(ticket.fullName)
+        local want, row, held = Shop.wants[history], ticket.hadRow, ticket.hadHeld
+        ns.busyClosed[history], ns.recentInvites[history] = nil, nil -- a real request in the next seconds isn't held up by it
+        if (want and want.n or 0) ~= ticket.wantN then return end
+        if row then ns.Pst.Restore(row) end
+        if held and not ns.held[held.name] then ns.held[held.name], ticket.hadHeld = held, nil end
+    end
+
+    function Shop.InvitedInGroup(message, guid)
+        if ns.ChatLocked() or ns.IsSecret(message) or type(message) ~= "string" then return end
+        local sender = ns.db.inviteBack and shopIntake() and whoInvited(message)
+        if not sender or peerKey(sender) == peerKey(ns.Transport.UnitAddress("player")) then return end
+        local key, history, name, now = peerKey(sender), historyKey(sender), rowName(sender), time()
+        Shop.NoteClass(sender, guid)
+        local class = Shop.classSeen[key] or ns.Pst.ClassOf(key)
+            or ns.db.stripRealm and Shop.classSeen[peerKey(shortName(sender))] -- the invite may go to that name here
+        if Shop.IsBlocked(sender) or class and ns.db.skipClasses[class] or findUnit(sender)
+            or ns.tickets[name] or ns.queue[1] or not Shop.RoomFor() or now - (ns.lastTry[history] or -AGAIN) < AGAIN then
+            return
+        end
+        -- what they asked for lately, or the city you picked on their "yes" row
+        local want, row, ordered = Shop.wants[history] or {}, ns.Pst.rows[key], ns.orders[name]
+        local asked = want.at and now - want.at <= ASK_FOR
+        local dest = row and row.dest or asked and want.dest and now - want.destAt <= ASK_FOR and want.dest or nil
+        local portal = dest ~= nil or asked and want.portal or nil
+        local order = Shop.WantedOrder(want)
+        if ns.db.requireDestination and not dest then return end
+        local held, wantN = Shop.HeldFor(sender), want.n or 0
+        if held then Shop.TakeHeld(held) end
+        local ticket = invite({ name = name, fullName = sender, class = class, dest = dest, src = asked and want.src or "BACK",
+                                message = asked and want.message or nil, pst = true, auto = true, order = order,
+                                forOrder = not portal and (order or ordered) and true or nil, portalRequested = portal, portalSaid = portal })
+        if not ticket then
+            if held then ns.held[held.name] = held end
+            return
+        end
+        ns.heldOff[history], backAt[history] = nil, now -- inviting you is a fresh ask
+        ticket.back, ticket.hadRow, ticket.hadHeld, ticket.wantN = true, row, held, wantN
+        if ticket.order then -- a row again if this comes to nothing (Shop.KeepOrder)
+            ticket.hadOrder = ordered ~= nil -- that row again, for as long as it had left
+            ticket.orderAt, ticket.orderSrc = ordered and ordered.created or want.orderAt, ordered and ordered.src or want.orderSrc
+            ticket.orderText = ordered and ordered.message
+        end
+        ns.Stats.Activity(name, "BACK", "", "invited you while you were in a group: invited")
     end
 end
 
@@ -3205,7 +3403,7 @@ local function observePortal(ticket, unit, cast)
 end
 
 local function welcome(ticket)
-    if not ticket.dest and not ticket.forOrder then -- joined with one portal already up: that's the one they're taking
+    if not ticket.dest and not ticket.forOrder and not ticket.back then -- joined with one portal already up: that's the one they're taking
         local open, several
         for key in pairs(ns.portalOpenUntil) do
             local cast = openPortal(key)
@@ -3318,6 +3516,7 @@ function Shop.OnRoster()
     for key, member in pairs(present) do
         local unit, address = member.unit, member.address
         ns.Pst.Drop(address) -- in your group, however they got there
+        Shop.NoteClass(address, nil, (select(2, UnitClass(unit))))
         local name = rowName(address)
         local ticket = ns.tickets[name]
         if not ticket and otherLeads then
@@ -3509,6 +3708,9 @@ local function onTick()
     if tickCount % 60 == 0 then
         for key, at in pairs(Shop.ordered) do
             if time() - at > ASK_FOR then Shop.ordered[key] = nil end
+        end
+        for key, want in pairs(Shop.wants) do
+            if time() - math.max(want.at or 0, want.orderAt or 0) > ASK_FOR then Shop.wants[key] = nil end
         end
         for name, asked in pairs(ns.recentAsk) do
             if time() - asked.at > ASK_FOR then
@@ -3720,6 +3922,7 @@ local function completeTrade(current)
         if stack.present and order and order[stack.kind] and meetsOrderLevel(stack.itemID, stack.levelCap) then
             local left = order[stack.kind] - 1
             order[stack.kind] = left > 0 and left or nil
+            Shop.WantFilled(entry, stack.kind, order[stack.kind])
             changed[entry] = true
         end
     end
@@ -5569,7 +5772,10 @@ function Shop.OnSystem(message)
         end
     end
 end
-handlers.CHAT_MSG_SYSTEM = Shop.OnSystem
+function handlers.CHAT_MSG_SYSTEM(message, ...)
+    Shop.OnSystem(message)
+    Shop.InvitedInGroup(message, (select(11, ...)))
+end
 handlers.PARTY_INVITE_REQUEST = Shop.OnPartyInvite
 handlers.GROUP_INVITE_CONFIRMATION = function() Shop.CheckJoin() end
 function handlers.PARTY_INVITE_CANCEL() -- they took their invite back, or it ran out
@@ -5971,7 +6177,13 @@ end
 for _, event in ipairs({ "CHAT_MSG_WHISPER", "CHAT_MSG_SAY", "CHAT_MSG_YELL", "CHAT_MSG_CHANNEL", "CHAT_MSG_PARTY",
                          "CHAT_MSG_PARTY_LEADER", "CHAT_MSG_RAID", "CHAT_MSG_RAID_LEADER", "CHAT_MSG_RAID_WARNING" }) do
     handlers[event] = function(...)
+        if not ns.ChatLocked() then Shop.NoteClass((select(2, ...)), (select(12, ...))) end
         Shop.OnChat(event, ...)
+    end
+end
+for _, event in ipairs({ "CHAT_MSG_GUILD", "CHAT_MSG_OFFICER" }) do -- never read: only the speaker's class is kept (2.9.1)
+    handlers[event] = function(...)
+        if not ns.ChatLocked() then Shop.NoteClass((select(2, ...)), (select(12, ...))) end
     end
 end
 
