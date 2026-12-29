@@ -1,11 +1,13 @@
 -- Pst.lua: someone who answers your advert with just "pst" or "me pls" (2.8.0).
--- They get a row on the bar with an Invite button. Nothing is sent to them and
--- nobody is invited until you click something. Kept in memory only.
+-- A clear one is invited as if they'd whispered "inv" (2.9.0, Shop.OnChat). The
+-- others ("yes"), and any that can't be invited just now, get a row on the bar
+-- with an Invite button. Kept in memory only.
 local ADDON, ns = ...
 local Pst = {}
 ns.Pst = Pst
 
-local AFTER_AD, ROW_FOR, ROWS_MAX = 120, 180, 6 -- seconds after an advert or yell; seconds a row stays; rows at once
+local AFTER_AD, ROW_FOR, ROWS_MAX = 300, 180, 6 -- seconds after an advert or yell; seconds a row stays; rows at once
+local CLASS_WAIT = 5 -- seconds a clear reply waits for the game to tell their class
 
 local rows = {} -- [Shop.PeerKey] = ticket-shaped entry, pstOnly = true
 Pst.rows = rows
@@ -32,23 +34,38 @@ local MARKS = { "\226\128[\128-\191]", "\226\129[\128-\175]", "\239\188[\129-\14
 
 -- A short reply is only these words, with at least one that answers.
 local ANSWER = set("pst psst interested intrested intersted interrested me yes yess yea yeah yep yup ye ya yah")
+local YES = set("yes yess yea yeah yep yup ye ya yah") -- could be answering something else: a row, never an invite
 local ONLY_FIRST = set("ye ya yah") -- "yes" as the first word, "you" anywhere else: "hey ya!", "would ya be interested?"
 local ASKS = set("would still") -- with a "?" they ask you: "would be interested?", "still interested?"
 local AROUND = set("i im am id be would very still too pls plz please ty thx thanks hi hey hello yo")
 local WORDS_MAX = 5
 
+-- Whether it's a short reply, and whether it's a clear one: no "yes" in it, no question.
 function Pst.IsReply(text)
     local question = text:find("?", 1, true) or text:find("\239\188\159", 1, true) -- full-width too
-    local count, answers = 0, false
+        or text:find("\216\159", 1, true) or text:find("\226\129[\135-\137]") -- Arabic; doubled
+    local count, answers, clear = 0, false, not question
     text = text:lower():gsub("\226\128[\152\153]", "") -- "i’m"
     for _, mark in ipairs(MARKS) do text = text:gsub(mark, " ") end
     text = text:gsub("['`]", ""):gsub("%p", " "):gsub("%f[%w]p s t%f[%W]", "pst")
     for word in text:gmatch("%S+") do
         count = count + 1
         answers = answers or ANSWER[word]
+        clear = clear and not YES[word]
         if not (ANSWER[word] or AROUND[word]) or ONLY_FIRST[word] and count > 1 or question and ASKS[word] then return false end
     end
-    return answers and count <= WORDS_MAX or false
+    return answers and count <= WORDS_MAX or false, clear
+end
+
+-- Whether Shop.OnChat reads this whisper as "inv": a clear short reply, soon enough after your advert.
+function Pst.Invites(text)
+    if not ns.db.pstInvite or GetTime() - advertAt > AFTER_AD then return false end
+    local reply, clear = Pst.IsReply(text)
+    return reply and clear
+end
+
+function Pst.ClassOf(key)
+    return classes[key]
 end
 
 -- Someone who may have a row: not blocked, not a class you skip, not still in
@@ -101,7 +118,8 @@ end
 
 -- A whisper that asks for nothing, from someone who isn't on the bar or in
 -- your group (Shop.OnChat checks all that but the order and where? rows).
-function Pst.Hear(name, sender, text, guid)
+-- again: the chat event, to read once more if only their class, still unknown, keeps them from an invite.
+function Pst.Hear(name, sender, text, guid, again)
     local key = ns.Shop.PeerKey(sender)
     if rows[key] or GetTime() - advertAt > AFTER_AD or not Pst.IsReply(text)
         or ns.orders[name] or ns.Shop.HeldFor(sender)
@@ -109,7 +127,7 @@ function Pst.Hear(name, sender, text, guid)
         return
     end
     local entry = { name = name, fullName = sender, src = "WHISPER", message = text, created = time(),
-                    paid = 0, joined = false, pstOnly = true, pst = true, ids = {} }
+                    paid = 0, joined = false, pstOnly = true, pst = true, ids = {}, again = again }
     if type(guid) == "string" and not ns.IsSecret(guid) then entry.ids[guid] = true end
     if not Pst.Allowed(entry) then return end
     local count = 0
@@ -124,10 +142,16 @@ end
 -- Every second: rows that have been up long enough go, quietly, and so does
 -- anyone blocked or skipped since.
 function Pst.Tick()
-    local now = time()
+    local now, known = time(), {}
     for _, entry in pairs(rows) do
-        if now - entry.created >= ROW_FOR or not Pst.Allowed(entry) then Pst.Drop(entry.fullName) end
+        if now - entry.created >= ROW_FOR or not Pst.Allowed(entry) then
+            Pst.Drop(entry.fullName)
+        elseif entry.again and (entry.class or now - entry.created >= CLASS_WAIT) then
+            if entry.class then known[#known + 1] = entry.again end
+            entry.again = nil
+        end
     end
+    for _, event in ipairs(known) do ns.Shop.OnChat(unpack(event, 1, event.n)) end
 end
 
 -- Oldest first, for the bar.

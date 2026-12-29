@@ -478,8 +478,12 @@ local function buildTargeting(page)
         check(page, channel[2], db.channels, channel[1], 0.33)
     end
 
+    check(page, "Invite people who answer my ad with just \"pst\"", db, "pstInvite", 1,
+        "Someone who whispers only \"pst\", \"interested\" or \"me pls\" within 5 minutes of your advert, portal yell or food and water yell is invited as if they'd whispered \"inv\". They get one invite, with no repeats if they're in another group. When there's no room, others are waiting, you're out of runes or they asked for a portal, food or water in the last 3 minutes, they get a row instead. \"Yes\" could be about something else, so it only gets a row. With those rows turned off below, nobody gets one: they're invited, or nothing happens. Only adverts and yells sent by Wooty count. Needs Whispers ticked above.")
+    check(page, "Accept requests to join my group", db, "joinRequests", 1,
+        "While your shop is open, someone who asks to join your group is accepted if there's room and nobody is waiting. Never someone you've blocked or a class you skip, or someone who has ordered food or water or asked for a portal in the last 3 minutes. When a group member suggests someone, or Wooty won't accept, the game's window stays up for you to answer.")
     check(page, "Show a row when someone answers my advert with just \"pst\"", db, "pstRows", 1,
-        "Someone who whispers only \"pst\", \"interested\", \"me pls\" or \"yes\" within 2 minutes of your advert, portal yell or food and water yell gets a row with an Invite button. Nothing is sent to them and nobody is invited until you click. The row goes after 3 minutes. Needs Whispers ticked above.",
+        "Someone who whispers a short reply within 5 minutes of your advert or yell and isn't invited, such as \"yes\", gets a row with an Invite button. The row goes after 3 minutes. Needs Whispers ticked above.",
         function() ns.Pst.Tick() end)
 
     heading(page, "Portals I sell")
@@ -536,7 +540,7 @@ local function buildTargeting(page)
     slider(page, "Invites to someone already in a group", db, "busyInvites", 1, 5, 1, 0.5)
     note(page, "Counts the first invite, so 1 never invites them again. The next one goes 5 seconds after the game says they're in a group, then every 10 seconds, or at once when they ask again, whisper you or invite you. If they're still in a group after the last one, Wooty stops, but invites them again if they ask again.", true)
     check(page, "Also tell buyers from Trade, General and LFG that they're in a group", db, "busyPublic", 1,
-        "Someone who whispered you is always told once to leave their group (Settings > Messages). With this on, so is someone who asked in public chat, so they know why your invite bounced. Off by default (on before 2.2.4).")
+        "Someone who whispered you is always told once to leave their group (Settings > Messages), except someone who whispered just \"pst\" or the like: they get one invite and no message. With this on, so is someone who asked in public chat, so they know why your invite bounced. Off by default (on before 2.2.4).")
 
     heading(page, "Your keywords")
     note(page, "Words Wooty should also understand, comma separated, on top of the ones it knows. Single words or phrases, two letters or more. Check a line with |cff69ccf0/wooty test <message>|r.", true)

@@ -1,8 +1,8 @@
 -- Cities.lua: the Cities tab's numbers (2.6.0). How many people asked for a
 -- portal in each city in the last hour, counted from this player's own chat,
 -- and how many Wooty mages are there. Counting never invites, whispers, adds
--- a row, saves or sends anything. "Count me" (2.7.0; on by default since
--- 2.8.2, after a one-time notice) is the one thing here that sends: see "Open shops".
+-- a row, saves or sends anything. "Count me" (2.7.0; since 2.8.2 a
+-- one-time notice asks, and OK or the x turns it on) is the one thing here that sends: see "Open shops".
 local _, ns = ...
 local Cities = {}
 ns.Cities = Cities
@@ -327,7 +327,7 @@ ns.Transport.OnChannelLost(function(route)
 end)
 
 ---------------------------------------------------------------------------
--- The notice (2.8.2): "Count me" goes on once a mage has seen it, once per
+-- The notice (2.8.2): "Count me" goes on when a mage clicks OK or the x, once per
 -- character, the first time they open their shop. Until they answer nothing is
 -- sent. Closed without an answer, it's back the next time the shop opens; put
 -- away by Wooty itself, for a fight or another of its windows, once that's over.

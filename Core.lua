@@ -2,13 +2,24 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.8.3"
+ns.VERSION = "2.9.0"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.9.0",
+        { mage = {
+            text = "While your shop is open, someone who whispers just \"pst\", \"interested\" or \"me pls\" within 5 minutes of your advert or yell is now invited automatically, as if they'd whispered \"inv\". \"Yes\" still only gets a row with an Invite button, and so does \"pst\" when there's no room, you're out of runes or they asked for a portal, food or water in the last 3 minutes. Someone in another group gets one invite, with no repeats. Only adverts and yells Wooty sends count. It's on for everyone. To turn it off, untick Invite people who answer my ad with just \"pst\" in Settings > Targeting.",
+            button = "Targeting settings", open = function() ns.Options.Toggle("targeting") end,
+          } },
+        { mage = {
+            text = "Someone who asks to join your group while your shop is open is now accepted automatically. When there's no room, they've ordered food or water or asked for a portal in the last 3 minutes, or you've blocked them or skip their class, the game's own window stays up and you decide. The same goes when a group member suggests someone. It's on for everyone. To turn it off, untick Accept requests to join my group in Settings > Targeting.",
+            button = "Targeting settings", open = function() ns.Options.Toggle("targeting") end,
+          } },
+    },
     {
         version = "2.8.3",
         { mage = "In public chat, a line that only says \"WTB TB to UC\" now counts as a portal request without the word portal, when the city they're in is yours. It needs a buy word and two cities joined by \"to\", \"2\", \">\", \"-\" or \"from\". A please, a tip or a price is usually fine, but with other words in it Wooty may still ignore it. Your skipped classes, block list, room and runes apply as usual." },
@@ -452,6 +463,8 @@ local DEFAULTS = {
     adChannels = { GENERAL = true, TRADE = true, LFG = false, DEFENSE = false, YELL = false, SAY = false },
     adStock = true, -- add ticked food and water to the advert
     pstRows = true, -- a short reply to your advert ("pst", "me pls") gets a row with an Invite button (2.8.0)
+    pstInvite = true, -- a clear one ("pst", "me pls", not "yes") is invited as if they'd whispered "inv" (2.9.0)
+    joinRequests = true, -- someone who asks to join your group while the shop is open is accepted (2.9.0)
     orders = true, -- "wtb 2 stacks water" in chat: a button on their row opens a trade, a second click puts it in
     inviteOrders = false, -- invite someone who orders food or water (no portal) as you would a portal buyer
     adRepeat = false, -- post the advert again on the next key press once adRepeatEvery has passed

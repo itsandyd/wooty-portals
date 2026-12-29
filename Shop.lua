@@ -210,7 +210,9 @@ function Shop.NewTicket(name, fields)
     local waiting, row = Shop.Unqueue(name), ns.orders[name]
     ns.orders[name] = nil
     ticket.order = mergeOrder(mergeOrder(row and row.order, waiting and waiting.order), ticket.order)
-    ticket.portalSaid = ticket.portalSaid or waiting and waiting.portalSaid or Shop.SaidPortal(ticket.fullName or name)
+    if not ticket.auto then -- let in for a short reply or a request to join: nothing older is carried along (2.9.0)
+        ticket.portalSaid = ticket.portalSaid or waiting and waiting.portalSaid or Shop.SaidPortal(ticket.fullName or name)
+    end
     if row and row.order then row.movedTo = ticket end
     if waiting then waiting.movedTo = ticket end
     return ticket
@@ -455,6 +457,7 @@ function Shop.CloseTicket(ticket, reason)
         ns.busyClosed[history] = ns.recentInvites[history]
     end
     if not awaitingArrival then Shop.CountNoShow(ticket) end
+    if ticket.auto and not ticket.joined and reason ~= "removed" then Shop.KeepOrder(ticket) end
     if reason == "expired" then
         ns.Print(ticket.name .. " never accepted the invite.")
     elseif reason == "declined" then
@@ -704,9 +707,16 @@ end
 -- code and reason a skipped request is logged with. Runes come last, so the
 -- out-of-runes line is said only when runes are all that's missing. seats:
 -- invites out that nobody has answered, counted as taken (the waiting list
--- counts them; a request with nobody waiting doesn't).
-function Shop.RoomFor(seats)
+-- counts them; a request with nobody waiting doesn't). Someone whose request to
+-- join was accepted, but who doesn't show in the group yet, always counts
+-- (2.9.0), except but: the customer this is asked for.
+function Shop.RoomFor(seats, but)
     seats = seats or 0
+    if seats == 0 then
+        for _, ticket in pairs(ns.tickets) do
+            if ticket.accepted and not ticket.joined and ticket ~= but then seats = seats + 1 end
+        end
+    end
     local raid = IsInRaid()
     if IsInGroup() and not UnitIsGroupLeader("player") then
         return false, "notleader", "you are not the party leader"
@@ -724,7 +734,7 @@ end
 -- runes. One who named a city since does (ticket.named): 2.7.0 took it for a
 -- destination, and its invites stay timed as they were.
 local function roomForTicket(ticket)
-    local room, code, says = Shop.RoomFor()
+    local room, code, says = Shop.RoomFor(0, ticket)
     if not room and code == "norunes" and ticket.forOrder and not ticket.dest and not ticket.named then
         return true
     end
@@ -748,11 +758,13 @@ end
 -- a retry leaves the ticket as it was. A call the game took is only an invite
 -- sent: it can still drop one to a player it can't invite, which the ticket's
 -- expiry covers.
-local function invite(entry, again)
+-- accepted: they asked to join your group and the game took your yes, so no
+-- invite is sent; everything else is the same (Shop.CheckJoin, 2.9.0).
+local function invite(entry, again, accepted)
     local address = entry.fullName or entry.name
     local key = historyKey(address)
     local lastInvite = ns.recentInvites[key]
-    ns.recentInvites[key] = time()
+    ns.recentInvites[key] = not accepted and time() or nil -- no invite sent, no cooldown
     local ticket = again and ns.tickets[entry.name]
     if ticket then
         ticket.invites = (ticket.invites or 0) + 1
@@ -762,7 +774,7 @@ local function invite(entry, again)
         recipient = entry.src == "CALL" and actionName(address) or shortName(address)
     end
     ns.lastTry[key] = time()
-    if not ns.Guarded(ns.Invite, recipient) then
+    if not accepted and not ns.Guarded(ns.Invite, recipient) then
         ns.recentInvites[key] = lastInvite
         if ticket then
             ticket.invites = ticket.invites - 1
@@ -777,7 +789,7 @@ local function invite(entry, again)
         Shop.NewTicket(entry.name, { fullName = entry.fullName, class = entry.class, dest = entry.dest,
                                      src = entry.src, message = entry.message, order = entry.order, forOrder = entry.forOrder,
                                      named = entry.named, pst = entry.pst, portalRequested = entry.pst and entry.portalRequested or nil,
-                                     whispered = entry.whispered, portalSaid = entry.portalSaid })
+                                     whispered = entry.whispered, portalSaid = entry.portalSaid, auto = entry.auto })
         ns.tickets[entry.name].invites = 1
         if entry.queued or entry.pstOnly then entry.movedTo = ns.tickets[entry.name] end
     end
@@ -785,7 +797,7 @@ local function invite(entry, again)
         ns.Stats.Funnel("invited")
         ns.PlayAlert()
         local rides = Shop.FreeRideText(address)
-        ns.Print("Invited " .. entry.name .. (entry.dest and (" (" .. entry.dest .. ")") or "") .. "."
+        ns.Print((accepted and "Accepted a request to join from " or "Invited ") .. entry.name .. (entry.dest and (" (" .. entry.dest .. ")") or "") .. "."
             .. (rides and (" " .. rides .. ".") or ""))
     end
     refreshUI()
@@ -807,9 +819,10 @@ function Shop.BusyInvites()
 end
 
 -- False once a buyer who has answered "already in a group" on this ticket has
--- had all their invites, even if the last one then reached them.
+-- had all their invites, even if the last one then reached them. auto: a short
+-- reply or a request to join, answered once and never invited again (2.9.0).
 local function canRetry(ticket)
-    return ticket.src ~= "CALL" and (not ticket.busy or (ticket.invites or 1) < Shop.BusyInvites())
+    return ticket.src ~= "CALL" and not ticket.auto and (not ticket.busy or (ticket.invites or 1) < Shop.BusyInvites())
 end
 
 -- Invites a ticket's buyer again now: a busy retry, their whisper, or their own
@@ -842,7 +855,7 @@ end
 -- stays and busyTick tries again, until Shop.BusyInvites() invites have had
 -- this answer, which closes it as busy. Said once; the buyer is told once to leave it.
 local function inGroup(ticket)
-    if ticket.src == "CALL" then
+    if ticket.src == "CALL" or ticket.auto then
         Shop.CloseTicket(ticket, "busy")
         return
     end
@@ -1543,8 +1556,12 @@ end
 -- An order for a customer, someone waiting or an order row, on top of what
 -- they asked before: a line when it's new or changed, and one whisper to
 -- someone who whispered it (only once there's something to give).
+Shop.ordered = {} -- [history key] = time() of their last order, whatever became of it (Shop.HasAsked)
 local function takeOrder(entry, order, src)
     local before = entry.order
+    Shop.ordered[historyKey(entry.fullName or entry.name)] = time()
+    if not before then entry.orderAt, entry.orderSrc = time(), src end -- when and where they ordered (Shop.KeepOrder)
+    if src == "WHISPER" then entry.orderSrc = src end
     entry.order = mergeOrder(before, order)
     if not sameOrder(before, entry.order) then
         ns.Print(orderLine(entry))
@@ -1570,6 +1587,7 @@ local function orderRow(name, sender, class, src, text, order, quiet) -- quiet: 
             count = count + 1
         end
         if count >= ORDERS_MAX then
+            Shop.ordered[historyKey(sender)] = time()
             return nil
         end
         entry = { name = name, fullName = sender, class = class, src = src, message = text, created = time(), paid = 0,
@@ -1582,6 +1600,18 @@ local function orderRow(name, sender, class, src, text, order, quiet) -- quiet: 
     end
     takeOrder(entry, order, src)
     return entry
+end
+
+-- An automatic invite that came to nothing (2.9.0): what they ordered since is an
+-- order row again, as old as the order. Not once they've paid, and never next to
+-- a row they already have. It was taken already, so ORDERS_MAX doesn't drop it.
+function Shop.KeepOrder(ticket)
+    if not (ticket.order and ticket.orderAt) or ticket.paid > 0 or ns.orders[ticket.name] or entryFor(ticket.fullName or ticket.name)
+        or time() - ticket.orderAt > (ORDER_FOR[ticket.orderSrc] or 180) then return end
+    local row = { name = ticket.name, fullName = ticket.fullName, class = ticket.class, src = ticket.orderSrc, message = ticket.orderText,
+                  created = ticket.orderAt, orderAt = ticket.orderAt, orderSrc = ticket.orderSrc, paid = 0, joined = false,
+                  orderOnly = true, order = ticket.order }
+    ns.orders[row.name], ticket.movedTo = row, row
 end
 
 -- The customer, waiting-list entry or order row with an order, by name.
@@ -2081,7 +2111,7 @@ end
 -- "wtb water uc" in Undercity; "wtb water 50 silv"). A food and water buyer who
 -- did, at any time, gets the portal messages after their tip, as before 2.7.1
 -- (completeTrade).
-waterBuyer.asked = {} -- [history key] = true
+waterBuyer.asked = {} -- [history key] = time() of the last such line
 
 -- Whether someone is here for food or water only (2.8.2): the one place that
 -- decides it for their row, its tooltip and the right-click, from what their
@@ -2160,8 +2190,18 @@ function Shop.NoteAsk(history, src, name, text, parsed, isRequest)
             asks = not ns.Match.OnlyOrdinaryNames(parsed)
         end
     end
-    if asks then waterBuyer.asked[history] = true end
+    if asks then waterBuyer.asked[history] = time() end
     return asks
+end
+
+-- Whether they've said what they want lately, or you've picked their city: a
+-- food or water order, a where? row, or, in the last ASK_FOR seconds, a portal or
+-- food or water asked for, whatever became of it. Then a short reply or a request to join is left to you (2.9.0).
+function Shop.HasAsked(sender)
+    local entry, asked, row = entryFor(sender), waterBuyer.asked[historyKey(sender)], ns.Pst.rows[peerKey(sender)]
+    local ordered = Shop.ordered[historyKey(sender)]
+    return entry ~= nil and entry.order ~= nil or ordered ~= nil and time() - ordered <= ASK_FOR or Shop.HeldFor(sender) ~= nil or row ~= nil and row.dest ~= nil
+        or asked ~= nil and time() - asked <= ASK_FOR
 end
 
 -- Settings, "Invite food and water buyers": someone who orders food or water
@@ -2275,6 +2315,12 @@ function Shop.Explain(message, src)
     ns.Print(string.format("As %s%s: %s (%s). Destination: %s. They are in: %s.", src, as,
         invite and "|cff40ff40would invite|r" or "|cffff8040would skip|r", reason, not place and parsed.dest or "not given",
         place or parsed.origin or "not said"))
+    local short, clear = ns.Pst.IsReply(message)
+    if src == "WHISPER" and short and not invite and ns.db.channels.WHISPER and not ns.Match.ListIn(ns.db.blockedWords, message) then -- a short reply (2.9.0)
+        ns.Print("As WHISPER, within 5 minutes of your advert or yell: " .. (clear and ns.db.pstInvite and not ns.db.requireDestination
+            and "invited automatically if there's room, or a row with an Invite button." or ns.db.pstRows
+            and "a row with an Invite button, no automatic invite." or "nothing, as those rows are turned off."))
+    end
     if order then
         ns.Print("As " .. src .. ": an order for " .. Shop.OrderText(order) .. "." .. what)
     end
@@ -2305,11 +2351,19 @@ end
 local function senderClass(guid)
     if guid and GetPlayerInfoByGUID and not ns.IsSecret(guid) then
         local ok, _, englishClass = pcall(GetPlayerInfoByGUID, guid)
-        return ok and type(englishClass) == "string" and englishClass or nil
+        return ok and not ns.IsSecret(englishClass) and type(englishClass) == "string" and englishClass ~= "" and englishClass or nil
     end
 end
 
 Shop.SenderClass = senderClass
+
+-- Whether you skip any class, so that a player's matters.
+function Shop.SkipsAny()
+    for _, skipped in pairs(ns.db.skipClasses) do
+        if skipped then return true end
+    end
+    return false
+end
 
 -- A visitor asks to spend their own scroll and may offer a tip in a second
 -- whisper. Neither message is a sale. Scope the tip to that visitor and visit.
@@ -2390,7 +2444,7 @@ function Shop.OnChat(event, text, sender, ...)
     local parsed = ns.Match.Parse(text, close)
     if parsed.pickupOnly then -- a ride or portal wanted: not this shop's, but not only water either
         if ticket or ns.db.channels[src] then
-            waterBuyer.asked[history] = true
+            waterBuyer.asked[history] = time()
             waterBuyer.hear(history, ticket, parsed, text, src)
         end
         return
@@ -2416,7 +2470,12 @@ function Shop.OnChat(event, text, sender, ...)
             wantedDest, ticket.named = false, true -- its invites go on as 2.7.0's did (roomForTicket)
         end
         waterBuyer.hear(history, ticket, parsed, text, src, Shop.NoteAsk(history, src, name, text, parsed, isRequest))
-        if (unsaid or ticket.forOrder) and (wantedDest or parsed.service and (allow or ticket.named)) then
+        if ticket.auto and not wantedDest and not ticket.travelled and waterBuyer.takesBack(parsed, text) then
+            -- "water only pls", "no port, just water": no portal after all, whatever they said since they got in (2.9.0)
+            ticket.portalRequested, ticket.dest, ticket.portal = nil, nil, nil
+            ticket.forOrder = ticket.forOrder or ticket.order ~= nil or nil
+            refreshUI()
+        elseif (unsaid or ticket.forOrder) and (wantedDest or parsed.service and (allow or ticket.named)) then
             ticket.portalRequested, ticket.forOrder = true, nil
         end
         if wantedDest then
@@ -2435,6 +2494,7 @@ function Shop.OnChat(event, text, sender, ...)
                 ticket.forOrder = true
                 ticket.dest, ticket.portal = nil, nil -- a previously open portal was only inferred
             end
+            if not ticket.order then ticket.orderText = said end
             takeOrder(ticket, order, src)
         end
         -- a whisper, or a new request in any chat (2.2.4), from a buyer stuck in a
@@ -2481,6 +2541,23 @@ function Shop.OnChat(event, text, sender, ...)
     local asks = Shop.NoteAsk(history, src, name, text, parsed, isRequest)
     waterBuyer.hear(history, nil, parsed, text, src, asks)
     if isRequest then ns.Pst.Drop(sender) end -- a real request now: its short reply's row goes
+    -- just "pst" after your advert: from here on it's a whispered "inv" (2.9.0). Only a row when you need a
+    -- destination, they've said what they want (Shop.HasAsked), you can't invite them right now (no room, others
+    -- waiting, no runes: never the waiting list), or while the game can't say whether they're a class you skip.
+    local short, again = src == "WHISPER" and not member and not isRequest and ns.Pst.Invites(text), nil
+    if short then
+        class = ns.Pst.ClassOf(key)
+        allow, code, reason = ns.Match.Decide({ service = true }, src, environment(name, text, class))
+        if allow and Shop.HasAsked(sender) then
+            allow = false
+        elseif allow and not class and Shop.SkipsAny() then
+            allow, again = false, { n = 3 + select("#", ...), event, text, sender, ... }
+        elseif allow and (not Shop.RoomFor() or ns.queue[1]) then
+            allow = false
+            if not Shop.CanPort() then runesOut(name) end
+        end
+        short, isRequest = allow, allow
+    end
     if code == "unknown_origin" and not member then
         if whereHere[name] then
             allow, code, reason = true, "invite", "invite" -- their /who put them here
@@ -2506,7 +2583,7 @@ function Shop.OnChat(event, text, sender, ...)
         if order then
             ns.Pst.Drop(sender) -- a real request now
         elseif src == "WHISPER" then
-            ns.Pst.Hear(name, sender, text, guid)
+            ns.Pst.Hear(name, sender, text, guid, again)
         end
         return
     end
@@ -2516,7 +2593,8 @@ function Shop.OnChat(event, text, sender, ...)
     local entry = { name = name, fullName = sender, class = class, dest = not waterHere and parsed.dest or nil,
                     forOrder = waterHere, named = waterHere, src = src, message = text,
                     at = time(), buyer = mage == "buyer" or nil }
-    if allow and not member then -- a request the matcher would invite, should they invite you next (Shop.OnPartyInvite)
+    if short then entry.pst, entry.auto = true, true end -- they haven't said what for; one invite, no repeats
+    if allow and not member and not short then -- a request the matcher would invite, should they invite you next (Shop.OnPartyInvite)
         ns.recentAsk[history] = entry
     end
 
@@ -2611,6 +2689,8 @@ function Shop.OnChat(event, text, sender, ...)
         end
     elseif order then
         orderRow(name, sender, class, src, text, order) -- no portal for now, but they can have food and water
+    elseif short then
+        ns.Pst.Hear(name, sender, text, guid) -- can't be invited now (no runes, say): a row, for when you can
     end
     if declined then -- said after the invite was tried, so it says what happened
         ns.Print(name .. " invited you, then asked for a portal. Declined their invite, and "
@@ -2826,6 +2906,162 @@ function Shop.OnBattleNetWhisper(text, guid, accountID, isMobile)
         bnSkipped[accountID] = time()
         ns.Print("A Battle.net friend asked for a portal, but not from a character you can invite here (in the game, "
             .. "on your realm and faction). Nobody was invited.")
+    end
+end
+
+---------------------------------------------------------------------------
+-- Requests to join your group (2.9.0). While the shop is open they're accepted
+-- for you, under the rules every invite follows. Anything else is left to you,
+-- in the game's own window: no room or others waiting, a suggestion from
+-- someone in the group, a request Wooty wouldn't accept, someone who has said
+-- what they want (Shop.HasAsked), or a player the game can't name.
+---------------------------------------------------------------------------
+do
+    local WINDOW = "GROUP_INVITE_CONFIRMATION"
+    local INFO_WAIT = 5 -- seconds the game has to say who they are
+    -- the request looked at last: { id, at = GetTime(), state = nil while the game can't say who
+    -- they are, "answered", or "left" to you }. Each is judged once.
+    local seen
+    local refused = false -- the game blocked an answer: none are tried again this session
+    local answering = false -- inside our answer, where the game may already ask about the next one
+    -- Requests came in, or were still waiting unseen behind another, while Wooty wasn't accepting any: whatever
+    -- is pending is left to you until the game has none left.
+    local leaveRest = false
+    local function accepting()
+        return not refused and shopIntake() and ns.db.joinRequests and not ns.db.requireDestination
+    end
+
+    local function pending()
+        if not (GetNextPendingInviteConfirmation and GetInviteConfirmationInfo and RespondToInviteConfirmation
+            and StaticPopupDialogs and StaticPopupDialogs[WINDOW]) then
+            return nil
+        end
+        local id = GetNextPendingInviteConfirmation()
+        return not ns.IsSecret(id) and id or nil
+    end
+
+    -- Only this request's window, never another's.
+    local function closeWindow(id)
+        if StaticPopup_Hide then pcall(StaticPopup_Hide, WINDOW, id) end
+    end
+
+    local function accept(id)
+        answering = true
+        local ok = ns.Guarded("RespondToInviteConfirmation", RespondToInviteConfirmation, id, true)
+        answering = false
+        if ok then return true end
+        refused = true
+        ns.Print("The game didn't let Wooty answer a request to join your group. Answer requests in the game's own window; "
+            .. "Wooty won't try again until you next log in or /reload.")
+        return false
+    end
+
+    local function blockedFirst(first)
+        first = ns.BlockKey(first)
+        for key in pairs(ns.db.blocked) do
+            if key:match("^%S+") == first then return true end
+        end
+        return false
+    end
+
+    -- Who asks, as chat names them: name, class; nil until the game can say. On
+    -- Forever every name has a surname, before any hyphen and realm ("First
+    -- Last-Some Realm"), and the block list needs the whole name. If the
+    -- request gives only the first name, the player's id has the surname in the
+    -- realm's place. For someone from another realm that's their realm, so it's
+    -- taken only when the request names no realm and nobody you've blocked has
+    -- that first name. A name the id doesn't give is never made up.
+    local function whoAsks(name, guid)
+        if not guid or not GetPlayerInfoByGUID then return nil end
+        local ok, _, class, _, _, _, first, second = pcall(GetPlayerInfoByGUID, guid)
+        if not ok or ns.IsSecret(class, first, second) or type(class) ~= "string" or class == "" then return nil end
+        first, second = plain(first, "string") or "", plain(second, "string") or ""
+        local function squash(realm) return (realm:gsub("%s", "")) end
+        local mine = GetNormalizedRealmName and GetNormalizedRealmName() or GetRealmName and GetRealmName() or ""
+        if ns.IsSecret(mine) then return nil end
+        local whole, realm = name:match("^([^%-]+)%-?(.*)$")
+        if not whole then return nil end
+        if second == "" or squash(second) == squash(mine) then second = nil end -- a realm that's yours says nothing
+        if RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() or WOW_PROJECT_CAMELOT and WOW_PROJECT_ID == WOW_PROJECT_CAMELOT
+            or GetBuildInfo and select(4, GetBuildInfo()) == 16001 then
+            local both = first:find("%S %S")
+            if whole:find("%S %S") then
+                return not (both and first ~= whole) and name or nil, class -- the two disagree: not certain
+            elseif both and first:match("^%S+") == whole then
+                return first .. (realm ~= "" and "-" .. realm or second and "-" .. second or ""), class
+            elseif first == whole and realm == "" and second and not second:find("[%s%-]") and not blockedFirst(first) then
+                return first .. " " .. second, class
+            end
+            return nil -- half a name could be anyone's
+        elseif realm ~= "" then
+            return name, class
+        elseif first == "" then
+            return nil
+        end
+        return first .. (second and "-" .. second or ""), class
+    end
+
+    -- Accepting would take you out of a queue you're in (a battleground, say): the game's window warns of it.
+    local function leavesQueue(id)
+        local queues = C_PartyInfo and C_PartyInfo.GetInviteConfirmationInvalidQueues
+        local ok, list = pcall(queues or function() end, id)
+        return ok and type(list) == "table" and #list > 0
+    end
+
+    -- "answered", "left", or nil when the game can't say yet who they are.
+    local function judge(id)
+        local kind, given, guid, _, toRaid = GetInviteConfirmationInfo(id)
+        if leaveRest or ns.IsSecret(kind, given, guid, toRaid) or kind ~= (LE_INVITE_CONFIRMATION_REQUEST or 1) then return "left" end
+        if type(given) ~= "string" or given == "" then return nil end
+        local sender, class = whoAsks(given, guid)
+        if not sender then return nil end
+        local name, key = rowName(sender), historyKey(sender)
+        local ticket = ns.tickets[name]
+        -- Only someone with no row, or invited automatically and with no city since: a row you've had a hand in
+        -- is yours to finish. A ticket holds its own spot; nobody jumps the waiting list or is put on it.
+        if Shop.IsBlocked(sender) or ns.db.skipClasses[class] or leavesQueue(id) or Shop.HasAsked(sender)
+            or ns.Pst.rows[peerKey(sender)] or ticket and (ticket.joined or not ticket.auto or ticket.dest) or not ticket and ns.queue[1]
+            or not Shop.RoomFor(0, ticket) or toRaid and not IsInRaid() or not accept(id) then
+            return "left"
+        end
+        ns.heldOff[key], ns.recentInvites[key] = nil, nil -- asking to join is a fresh ask
+        Shop.DeclineTheirInvite(sender)
+        ns.Stats.Activity(name, "JOIN", "", "asked to join your group: accepted")
+        if ticket then -- invited already: this is their answer
+            ticket.invitedAt, ticket.busy = time(), nil
+            busyLine.settled(ticket)
+            ns.Print(name .. " asked to join. Accepted.")
+            refreshUI()
+        else
+            ticket = invite({ name = name, fullName = sender, class = class, src = "JOIN", pst = true, auto = true }, nil, true)
+        end
+        ticket.accepted = true
+        return "answered"
+    end
+
+    -- The request the game would ask you about next: on its event, and every
+    -- second for one behind another. An answered one isn't answered again, and
+    -- its window closes once the game has cleared it: before that, closing it
+    -- would only bring it back.
+    function Shop.CheckJoin()
+        if answering then return end -- looked at right after
+        local id = pending()
+        if seen and seen.id ~= id and seen.state == "answered" then closeWindow(seen.id) end
+        if not id then
+            seen, leaveRest = nil, false
+            return
+        elseif not seen or seen.id ~= id then
+            seen = { id = id, at = GetTime() }
+        end
+        if not accepting() then leaveRest = true end
+        if seen.state then return end
+        local state = judge(id)
+        if not state and GetTime() - seen.at < INFO_WAIT then return end
+        seen = { id = id, at = GetTime(), state = state or "left" }
+        if state == "answered" then
+            if pending() ~= id then closeWindow(id) end
+            C_Timer.After(0, Shop.CheckJoin) -- the next one, or this one's window if it came up after our answer
+        end
     end
 end
 
@@ -3271,6 +3507,9 @@ local function onTick()
         ns.Stats.OpenTime(10)
     end
     if tickCount % 60 == 0 then
+        for key, at in pairs(Shop.ordered) do
+            if time() - at > ASK_FOR then Shop.ordered[key] = nil end
+        end
         for name, asked in pairs(ns.recentAsk) do
             if time() - asked.at > ASK_FOR then
                 ns.recentAsk[name] = nil
@@ -3281,6 +3520,7 @@ local function onTick()
     Shop.DrainQueue() -- also drops anyone who has waited too long
     Shop.ExpireOrders() -- old food and water order rows; nothing else about orders runs from a timer
     ns.Pst.Tick() -- short replies' rows
+    Shop.CheckJoin() -- a request to join whose class came late, or that was behind another
     Shop.ExpireWhere() -- where? rows nobody resolved, and a /who with no answer
     if not next(ns.tickets) then
         return
@@ -5331,6 +5571,7 @@ function Shop.OnSystem(message)
 end
 handlers.CHAT_MSG_SYSTEM = Shop.OnSystem
 handlers.PARTY_INVITE_REQUEST = Shop.OnPartyInvite
+handlers.GROUP_INVITE_CONFIRMATION = function() Shop.CheckJoin() end
 function handlers.PARTY_INVITE_CANCEL() -- they took their invite back, or it ran out
     ns.invitedBy = nil
 end

@@ -645,7 +645,7 @@ local function rowTip(tip, ticket)
     if ticket.message then
         tip:AddLine("\"" .. ticket.message .. "\"", 0.8, 0.8, 0.8, true)
     end
-    tip:AddLine("Came from: " .. (ticket.src == "MANUAL" and "your own invite" or (ticket.src or "?")), 0.6, 0.6, 0.6)
+    tip:AddLine("Came from: " .. (ticket.src == "MANUAL" and "your own invite" or ticket.src == "JOIN" and "a request to join your group" or (ticket.src or "?")), 0.6, 0.6, 0.6)
     if ticket.queued then
         tip:AddLine("On the waiting list: invited as soon as a spot opens", 0.7, 0.55, 1, true)
     elseif ticket.orderOnly then
