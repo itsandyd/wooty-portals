@@ -829,6 +829,12 @@ local function buildMessages(page)
         "|cff69ccf0%destination%|r where they're going    |cff69ccf0%location%|r where you are    |cff69ccf0%subzone%|r your district    |cff69ccf0%price%|r starting price\n|cff69ccf0%name%|r their name    |cff69ccf0%tip%|r what they tipped    |cff69ccf0%stock%|r your food and water    |cff69ccf0%seconds%|r seconds left on an open portal")
     note(page, "The whisper when you right-click \"where to?\" on a row. Only a click sends it.", true)
     messageField(page, "whereTo")
+    note(page, "Quick messages: right-click a customer's status on the bar to whisper them the first of these that fits. The status tooltip shows it first. Only a click sends one, and the same words go to a person at most once every 10 seconds. %name%, %destination%, %location% and %price% work here; a sentence with %price% is left out for prepaid customers.", true)
+    for _, quick in ipairs({ { "quickWait", "They're on the waiting list, or with you and waiting for a portal" }, { "quickWhere", "They're in your group, but somewhere else" },
+                             { "quickUp", "They're with you and their portal is open" }, { "quickTrade", "They're with you and ordered food or water" } }) do
+        note(page, quick[2] .. ":", true)
+        messageField(page, quick[1])
+    end
     for _, entry in ipairs(MESSAGES) do
         check(page, entry[2], db.send, entry[1], db.via[entry[1]] and 0.62 or 1)
         if db.via[entry[1]] then -- sent to one customer: party chat or a whisper
@@ -910,6 +916,8 @@ local function buildGoods(page)
         function()
             ns.UI.Refresh()
         end)
+    slider(page, "Water button: stacks it puts in", ns.db, "waterButtonStacks", 1, 6, 1, 0.5)
+    note(page, "Every customer in your group has a Water button on their row. Click it once to open a trade with them and again to put the water in; you still accept the trade yourself. Someone with an order has their order button instead. This number is only for the button: it doesn't change what \"wtb water\" means.", true)
     check(page, "Invite food and water buyers", ns.db, "inviteOrders", 1,
         "Someone who orders food or water without asking for a portal is invited like a portal buyer, from the same chats and with the same skipped classes, cooldown and customer limit. With no room, or people already waiting, they get a row of their own instead. Needs \"Take food and water orders from chat\".")
     finish(page)

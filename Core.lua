@@ -2,13 +2,26 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.10.0"
+ns.VERSION = "2.11.0"
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.11.0",
+        { mage = {
+            text = "Quick messages: right-click a customer's status on the bar to whisper them the line that fits. Waiting list, or with you and waiting for a portal: \"One moment!\" In your group but somewhere else: where you are. With you and their portal is open: \"Portal is up!\" With you and they ordered food or water: \"Trade me!\" Hover the status to see the words first. Nothing is sent without your click, and the same words go to a person at most once every 10 seconds. Edit the words in Settings > Messages.",
+            button = "Messages settings", open = function() ns.Options.Toggle("messages") end,
+          } },
+        { mage = {
+            text = "Every customer in your group now has a Water button on their row. Click it once to open a trade and again to put in 1 stack, or up to 6 if you change it in Settings > Food & Water. You still accept the trade yourself. Someone with an order has their order button instead.",
+            button = "Food & Water settings", open = function() ns.Options.Toggle("goods") end,
+          } },
+        { mage = "Shift + left-click Water or Food on the bar to conjure the best rank you know. Shift + right-click a customer's name to open a whisper to them. The clicks without Shift do what they did before." },
+        { mage = "If you know Evocation, a button for it shows on the bar while it's ready. The game doesn't let add-ons see your mana, so it can't wait until you're low. It can't appear or go away during combat; it catches up afterwards. And an open portal's button now flashes at 29 and 15 seconds left. The flashes are only for you: they send nothing." },
+    },
     {
         version = "2.10.0",
         { mage = {
@@ -484,6 +497,7 @@ local DEFAULTS = {
     joinRequests = true, -- someone who asks to join your group while the shop is open is accepted (2.9.0)
     inviteBack = true, -- someone who invites you while you're in a group gets an invite from you, if there's room (2.9.1)
     orders = true, -- "wtb 2 stacks water" in chat: a button on their row opens a trade, a second click puts it in
+    waterButtonStacks = 1, -- stacks the water button on a customer's row puts in the trade, 1 to 6 (2.11.0)
     inviteOrders = false, -- invite someone who orders food or water (no portal) as you would a portal buyer
     adRepeat = false, -- post the advert again on the next key press once adRepeatEvery has passed
     adRepeatEvery = 90, -- seconds; never under 60
@@ -516,6 +530,10 @@ local DEFAULTS = {
         stock = "I also have %stock% if you need any. Pay what you like, just ask!",
         prepaidStatus = "You're prepaid %ends%. %count% so far!", -- the Send status button (2.10.0)
         whereTo = "Where to?", -- a right-click on a row's "where to?" (2.8.0)
+        quickWait = "One moment!", -- a right-click on a row's status (2.11.0): which one goes out follows where they stand
+        quickWhere = "I'm in %location%!",
+        quickUp = "Portal is up!",
+        quickTrade = "Trade me!",
         order = "Sure! I have %stock%. I'm in %location%, trade me when you're here.",
         promo = "Add your optional customer message here.",
         ad = "Wooty Portals open in %location%! Portals to %portals%. Tips start at %price%, pay what you like. PST for an invite!",

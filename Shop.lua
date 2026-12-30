@@ -3591,6 +3591,12 @@ local function canReachPortal(ticket, unit, cast)
     return not ticket.call or ns.MageCalls.CanUsePortal(ticket.call, unit, cast)
 end
 
+-- Whether the portal they want is open here, for them to take (2.11.0).
+function Shop.PortalUp(ticket)
+    local cast = ticket.dest and openPortal(ticket.dest)
+    return cast and canReachPortal(ticket, findUnit(ticket.fullName or ticket.name), cast) or false
+end
+
 local function observePortal(ticket, unit, cast)
     if not cast or ticket.travelled or ticket.forOrder and not ticket.dest then return end
     if not canReachPortal(ticket, unit, cast) then return end
@@ -3601,6 +3607,11 @@ local function observePortal(ticket, unit, cast)
         if ticket.call then ns.MageCalls.PortalOpened(ticket.call, cast) end
     end
     return true
+end
+
+-- A message without the sentences that quote your starting tip, for someone who has paid already.
+function Shop.WithoutPrice(words)
+    return (words:gsub("[^%.!%?]*%%[Pp][Rr][Ii][Cc][Ee]%%[^%.!%?]*[%.!%?]*", ""):gsub("%s+$", ""))
 end
 
 local function welcome(ticket)
@@ -3621,9 +3632,7 @@ local function welcome(ticket)
     local db = ns.db
     local messages = db.messages
     if Shop.Prepaid(ticket) then -- they've paid: the welcome leaves out the sentence with your starting tip
-        local function unpriced(words)
-            return (words:gsub("[^%.!%?]*%%[Pp][Rr][Ii][Cc][Ee]%%[^%.!%?]*[%.!%?]*", ""):gsub("%s+$", ""))
-        end
+        local unpriced = Shop.WithoutPrice
         messages = setmetatable({}, { __index = function(_, key)
             local own = db.messages[key]
             local left = unpriced(own)
@@ -4249,6 +4258,15 @@ function Shop.ConjureSpell(item)
     return item.kind == "food" and "Conjure Food" or "Conjure Water"
 end
 
+-- The best rank of this kind you know (2.11.0), as a click on its slot would cast it.
+function Shop.BestConjure(kind)
+    for index = #Shop.RANKS, 1, -1 do
+        local row = Shop.RANKS[index]
+        local spell = row[3] == kind and Shop.ConjureSpell({ spellID = row[4], kind = kind })
+        if spell then return spell end
+    end
+end
+
 -- Wooty's own trade requests (2.2.2). One the other side never answers (they
 -- were going through the portal, say) leaves the game holding a trade with no
 -- window: anyone who trades you is told you're busy and you can't trade
@@ -4558,6 +4576,18 @@ function Shop.OrderTooltip(entry)
     return lines
 end
 
+-- The water button on a customer's row (2.11.0), for anyone in your group whose
+-- row has no order button: your own amount from Settings, as an order that
+-- lives only for the click or the tooltip. Nothing about it is kept with the
+-- customer or the trade, so their orders, sales and thanks stay as if you had
+-- dragged the stacks in. nil where there's no such button.
+function Shop.WaterButton(entry)
+    if not entry or not entry.joined or ns.db.orders and entry.order then return nil end
+    local n = tonumber(ns.db.waterButtonStacks) or 1
+    return { name = entry.name, fullName = entry.fullName, demo = entry.demo, byButton = true,
+             order = { water = math.max(1, math.min(6, math.floor(n))) } }
+end
+
 -- Puts what an order is still missing into the open trade, which the caller
 -- has checked is with them. What the trade already holds counts, so a second
 -- click adds only the rest. Bag and trade slots are each used once per fill
@@ -4569,7 +4599,7 @@ local function fillTrade(entry)
         ns.Print(reason)
         return
     end
-    local inTrade, free = tradeHolds(entry, true)
+    local inTrade, free = tradeHolds(entry, not entry.byButton)
     local missingAll, full = 0, false
     for _, kind in ipairs(ORDER_KINDS) do
         local missing = (entry.order[kind] or 0) - inTrade[kind]
@@ -4591,7 +4621,7 @@ local function fillTrade(entry)
                 C_Container.PickupContainerItem(stack.bag, stack.slot)
                 local index = table.remove(free, 1)
                 ClickTradeButton(index)
-                trade.fills[index] = { entry = entry, kind = kind, itemID = stack.itemID }
+                if not entry.byButton then trade.fills[index] = { entry = entry, kind = kind, itemID = stack.itemID } end
                 put = put + 1
             end
             if #stacks > 0 and put < missing and not full then
@@ -4603,7 +4633,7 @@ local function fillTrade(entry)
     if full then
         ns.Print("The trade window is full.")
     elseif missingAll == 0 then
-        ns.Print(entry.name .. "'s order is already in the trade.")
+        ns.Print(entry.byButton and "The water is already in the trade." or entry.name .. "'s order is already in the trade.")
     end
     checkFilledSlots(trade)
     for _, stack in pairs(trade.fills) do
@@ -4633,14 +4663,15 @@ end
 -- Nothing else opens a trade or moves an item for an order: no timer, no
 -- event, TRADE_SHOW included.
 function Shop.FillOrder(entry)
-    if not (ns.db.orders and entry and entry.order) or entry.demo then
+    if not (entry and entry.order and (ns.db.orders or entry.byButton)) or entry.demo then
         return
     end
+    local again = entry.byButton and "Water again" or "their order again"
     if tradeIsOpen() then
         if not Shop.OrderReady(entry) then
             local partner = tradePartner()
-            ns.Print(partner and ("You're trading with " .. partner .. ". Finish that trade, then click " .. entry.name
-                .. "'s order again.") or "Couldn't tell who the trade is with, so nothing was put in.")
+            ns.Print(partner and ("You're trading with " .. partner .. ". Finish that trade, then click " .. (entry.byButton and again or entry.name
+                .. "'s order again") .. ".") or "Couldn't tell who the trade is with, so nothing was put in.")
             return
         end
         local ok = pcall(fillTrade, entry)
@@ -4652,7 +4683,7 @@ function Shop.FillOrder(entry)
     local address = entry.fullName or entry.name
     local unit = findUnit(address) or (targetIs(address) and "target")
     if not (unit and InitiateTrade) then
-        ns.Print("Target " .. entry.name .. " (or ask them to open a trade with you), then click their order again.")
+        ns.Print("Target " .. entry.name .. " (or ask them to open a trade with you), then click " .. again .. ".")
         return
     end
     if tooFar(unit) then
@@ -4660,7 +4691,7 @@ function Shop.FillOrder(entry)
         return
     end
     if askTrade(unit, entry.name, address) then
-        ns.Print("Opening a trade with " .. entry.name .. ". Click their order again to put it in.")
+        ns.Print("Opening a trade with " .. entry.name .. ". Click " .. again .. " to put it in.")
     end
 end
 
@@ -4689,6 +4720,15 @@ function Shop.TradeWith(entry)
         return
     end
     askTrade(unit, entry.name, address)
+end
+
+-- Shift + right-click on a row's name (2.11.0): the chat box, set to whisper them. You type and send it.
+function Shop.WhisperTo(entry)
+    local name = entry and Shop.ActionName(entry)
+    if not name then return end
+    name = shortName(name) .. (name:match("%-.*$") or ""):gsub("%s", "") -- the chat box would take a realm's second word for your message
+    local open = ChatFrameUtil and ChatFrameUtil.SendTell or ChatFrame_SendTell
+    if not (open and pcall(open, name)) then ns.Print("Couldn't open a whisper. Type /w " .. name .. " instead.") end
 end
 
 local function onTradeShow()
@@ -6115,7 +6155,15 @@ function R.cooldownLeft(spell)
     if start <= 0 or duration <= 0 then
         return 0
     end
-    return math.max(0, start + duration - GetTime())
+    return math.max(0, start + duration - GetTime()), duration
+end
+
+-- For the Evocation button (2.11.0): true when it's off cooldown, false when it isn't,
+-- nil when the game won't say. The global cooldown doesn't count.
+function Shop.SpellReady(spellID)
+    local left, length = R.cooldownLeft(spellID)
+    if left == nil then return nil end
+    return left == 0 or length <= 1.5
 end
 
 -- Free or not changed: the bar, the settings box and the On call offer follow.

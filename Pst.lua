@@ -223,3 +223,73 @@ function Pst.AskWhere(entry, could)
         refresh()
     end
 end
+
+---------------------------------------------------------------------------
+-- Right-click on a customer's status (2.11.0): whispers them the message that
+-- fits where they stand, from the click. Only what their row already knows
+-- decides it, never what they've said in chat.
+---------------------------------------------------------------------------
+-- [Shop.PeerKey] = { [message key, and "say:" .. its words] = GetTime() it went out, last = GetTime() of any }:
+-- by its words too, as you may have given two of them the same
+local quickAt = {}
+
+-- Which message fits: its key in db.messages, or nil where none does.
+local function quickKey(entry)
+    if entry.queued then return "quickWait" end
+    if not entry.joined or entry.travelled then return nil end
+    if entry.place then return "quickWhere" end
+    if not entry.seenNear then return nil end -- not with you yet, as far as the game says
+    if ns.Shop.PortalUp(entry) then return "quickUp" end
+    if ns.db.orders and entry.order then return "quickTrade" end
+    return not ns.Shop.GoodsOnly(entry) and "quickWait" or nil
+end
+
+local function quickSince(entry, key)
+    local sent = quickAt[ns.Shop.PeerKey(entry.fullName or entry.name)]
+    return sent and sent[key] and GetTime() - sent[key] or math.huge
+end
+
+-- At most 255 bytes, as the game sends, without cutting a letter in half.
+local function fit(text)
+    if #text <= 255 then return text end
+    local last = 255
+    while last > 0 and (text:byte(last + 1) or 0) >= 128 and text:byte(last + 1) < 192 do last = last - 1 end
+    return text:sub(1, last)
+end
+
+function Pst.JustSent(entry)
+    return not entry.demo and quickSince(entry, "last") < SENT_FOR
+end
+
+-- What a right-click would do right now, for the click and the tooltip alike:
+-- "send", the exact words and their key, or why not ("asked", "blocked",
+-- "empty", "locked"), or nil where no message fits.
+function Pst.QuickState(entry)
+    local key = entry and not entry.demo and ns.Shop.OnBar(entry) and quickKey(entry)
+    if not key then return nil end
+    if ns.Shop.IsBlocked(entry.name) then return "blocked" end
+    local words = ns.db.messages[key]
+    if ns.Shop.Prepaid(entry) then words = ns.Shop.WithoutPrice(words) end
+    local text = fit(ns.Format(words, { name = entry.name, destination = entry.dest }))
+    if quickSince(entry, key) < ASK_GAP or quickSince(entry, "say:" .. text) < ASK_GAP then return "asked" end
+    if not text:find("%S") then return "empty" end
+    if ns.ChatLocked() then return "locked" end
+    return "send", text, key
+end
+
+-- seen: the words it would have sent when the button went down. If that has
+-- changed since, nothing goes out: the tooltip shows the new ones first.
+function Pst.QuickSend(entry, seen)
+    local state, text, key = Pst.QuickState(entry)
+    if state == "locked" then
+        ns.Print("The game has locked chat for now, so nothing was sent. Try again in a moment.")
+    elseif state == "send" and text == seen and ns.SendChat(text, "WHISPER", entry.fullName or entry.name) then
+        local who = ns.Shop.PeerKey(entry.fullName or entry.name)
+        local sent, now = quickAt[who] or {}, GetTime()
+        quickAt[who] = sent
+        for what, at in pairs(sent) do if now - at >= ASK_GAP then sent[what] = nil end end
+        sent[key], sent["say:" .. text], sent.last = now, now, now
+        C_Timer.After(SENT_FOR, refresh)
+        refresh()
+    end
+end

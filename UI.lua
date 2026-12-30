@@ -418,6 +418,26 @@ local function createPortalButton(city)
     timer:SetPoint("CENTER", icon, "CENTER", 0, 0)
     button.timer = timer
 
+    -- a brief flash over the icon at 29 and 15 seconds (2.11.0); only colour, so combat doesn't matter
+    local flash = badgeHolder:CreateTexture(nil, "ARTWORK")
+    flash:SetAllPoints(icon)
+    flash:SetColorTexture(1, 1, 1, 1)
+    flash:Hide()
+    function button.Flash()
+        local gone = 0
+        flash:SetAlpha(0)
+        flash:Show()
+        badgeHolder:SetScript("OnUpdate", function(self, elapsed) -- three pulses
+            gone = gone + elapsed
+            if gone >= 1.2 then
+                self:SetScript("OnUpdate", nil)
+                flash:Hide()
+            else
+                flash:SetAlpha(0.7 * math.abs(math.sin(gone / 0.4 * math.pi)))
+            end
+        end)
+    end
+
     button:SetScript("PostClick", afterPortalClick)
 
     tooltip(button, function(tip)
@@ -466,11 +486,65 @@ function UI.LayoutPortals()
         end
     end
     bar.empty:SetShown(shown == 0)
+    UI.LearnedConjure()
+    UI.CheckEvocation()
     UI.Refresh()
+end
+
+-- Evocation (2.11.0): a button at the right end of the portals while you know
+-- it, it's ready and your mana is under 20%. Forever keeps mana from add-ons,
+-- in or out of combat: then it shows whenever Evocation is ready. A secure
+-- button can't come or go in combat, so it catches up afterwards. Its place is
+-- kept free on the bar, so nothing moves when it does.
+local EVOCATION, LOW_MANA = 12051, 0.2
+local evocation
+local function knowsEvocation() return ns.SpellKnownByID(EVOCATION) == true end
+local function manaLow() -- true, false, or nil when the game won't say
+    if not (UnitPower and UnitPowerMax) then return nil end
+    local ok, mana = pcall(UnitPower, "player", 0)
+    local fine, most = pcall(UnitPowerMax, "player", 0)
+    if not (ok and fine) or ns.IsSecret(mana, most) or type(mana) ~= "number" or type(most) ~= "number" or most <= 0 then return nil end
+    return mana / most < LOW_MANA
+end
+
+function UI.CheckEvocation()
+    if not bar or InCombatLockdown() then return end
+    local ready = knowsEvocation() and ns.Shop.SpellReady(EVOCATION)
+    if ready == nil then return end -- can't say right now: as it was
+    local show = ready and manaLow() ~= false
+    if not evocation then
+        if not show then return end
+        evocation = CreateFrame("Button", "WootyPortalsEvocation", bar, "SecureActionButtonTemplate")
+        evocation:RegisterForClicks("AnyUp", "AnyDown")
+        evocation:SetAttribute("type1", "spell")
+        evocation:SetAttribute("spell1", EVOCATION)
+        local edge = evocation:CreateTexture(nil, "BACKGROUND")
+        edge:SetPoint("TOPLEFT", -1, 1)
+        edge:SetPoint("BOTTOMRIGHT", 1, -1)
+        edge:SetColorTexture(COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], 1)
+        local icon = evocation:CreateTexture(nil, "ARTWORK")
+        icon:SetAllPoints()
+        icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+        icon:SetTexture(ns.SpellTexture(EVOCATION) or "Interface\\Icons\\Spell_Nature_Purge")
+        local highlight = evocation:CreateTexture(nil, "HIGHLIGHT")
+        highlight:SetAllPoints()
+        highlight:SetColorTexture(1, 1, 1, 0.18)
+        tooltip(evocation, function(tip)
+            local name = ns.SpellName(EVOCATION)
+            tip:SetText(not ns.IsSecret(name) and name or "Evocation", 1, 1, 1)
+            tip:AddLine("Left-click: cast", 0.8, 0.8, 0.8)
+            tip:AddLine(manaLow() == nil and "Here whenever it's ready: the game doesn't let add-ons see your mana." or "Your mana is under 20%.", 0.6, 0.6, 0.6, true)
+        end)
+        evocation:Hide()
+        layoutDirty = true
+        reflowBar()
+    end
+    if evocation:IsShown() ~= show then evocation:SetShown(show) end
 end
 
 -- Runs every second: counts each open portal down on its button.
 function UI.PortalTimers()
+    UI.CheckEvocation()
     for key, button in pairs(portalButtons) do
         local left = math.ceil(ns.Shop.PortalLeft(key))
         if left <= 0 then
@@ -481,6 +555,14 @@ function UI.PortalTimers()
             end
         else
             button.timer:SetText(left)
+            -- once each per portal; one first seen later than that (you were away) isn't flashed for it
+            if left > 29 then button.flashed = nil end
+            for _, at in ipairs({ 29, 15 }) do
+                if left <= at and left > at - 3 and (button.flashed or 60) > at then
+                    button.flashed = at
+                    button.Flash()
+                end
+            end
             local closing = left <= 30
             if closing then
                 button.timer:SetTextColor(1, left <= 10 and 0.2 or 0.55, 0.1)
@@ -713,21 +795,26 @@ end
 -- Rows can move between a press and its release (one above expires, say), so a
 -- click counts only for whoever was there when that mouse button went down.
 -- Each button has its own press: a second one can't point the first elsewhere.
+local function goodsButton(ticket) -- what their food and water button is: "water" (2.11.0), "order" or nil
+    return ticket and (ns.Shop.WaterButton(ticket) and "water" or ticket.order and "order") or nil
+end
 local function watchPress(button, row)
     button.presses = {}
     button:SetScript("OnMouseDown", function(self, mouseButton)
-        self.presses[mouseButton or "LeftButton"] = { entry = row.ticket, ask = ns.Pst.AskState(row.ticket) == "send" }
+        self.presses[mouseButton or "LeftButton"] = { entry = row.ticket, ask = ns.Pst.AskState(row.ticket) == "send",
+            quick = select(2, ns.Pst.QuickState(row.ticket)), goods = goodsButton(row.ticket) }
     end)
 end
--- Whether it's still them, and whether a right-click could have asked them then.
+-- Whether it's still them, whether a right-click could have asked them then, what one on their
+-- status would have sent, and what their food and water button was.
 -- A click with no press (a gamepad add-on's) has only its own moment to go by.
 local function samePress(button, row, mouseButton)
     local press = button.presses[mouseButton or "LeftButton"]
     button.presses[mouseButton or "LeftButton"] = nil
-    if not press then return true, true end
+    if not press then return true, true, (select(2, ns.Pst.QuickState(row.ticket))), goodsButton(row.ticket) end
     local pressed = press.entry
     while pressed and pressed.movedTo do pressed = pressed.movedTo end
-    return pressed == row.ticket, press.ask
+    return pressed == row.ticket, press.ask, press.quick, press.goods
 end
 
 -- The destination tooltip's line for a right-click, from the click's own check; nil where it does nothing.
@@ -737,6 +824,16 @@ local function askLine(ticket)
     local state, text = ns.Pst.AskState(ticket)
     if state == "send" then return "Right-click: whisper them \"" .. text .. "\"" end
     return state and "Right-click: nothing, " .. ASK_WHY[state] or nil
+end
+
+-- The status tooltip's line for a right-click (2.11.0), the same way.
+local QUICK_WHY = { asked = "you just sent them that", blocked = "they're on your block list", empty = "that quick message is empty",
+                    locked = "the game has locked chat for now" }
+local function quickLine(ticket)
+    if not ticket or ticket.demo then return nil end
+    local state, text = ns.Pst.QuickState(ticket)
+    if state == "send" then return "Right-click: whisper them \"" .. text .. "\"" end
+    return "Right-click: nothing, " .. (QUICK_WHY[state] or "no quick message fits this status")
 end
 
 local function createRow(index)
@@ -817,6 +914,39 @@ local function createRow(index)
     row.tag:SetPoint("TOPLEFT", row.tagEdge, "TOPLEFT", 1, -1)
     row.tag:SetPoint("BOTTOMRIGHT", row.tagEdge, "BOTTOMRIGHT", -1, 1)
 
+    -- the tag takes clicks (2.11.0): a button over it, with the row's own tooltip
+    local state = CreateFrame("Button", nil, row)
+    state:SetPoint("TOPLEFT", row.tagEdge, "TOPLEFT", 0, 0)
+    state:SetPoint("BOTTOMRIGHT", row.tagEdge, "BOTTOMRIGHT", 0, 0)
+    state:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    watchPress(state, row)
+    state:SetScript("OnClick", function(_, mouseButton)
+        local same, _, words = samePress(state, row, mouseButton)
+        if GameTooltip.IsOwned and GameTooltip:IsOwned(state) and state.says ~= quickLine(row.ticket) then words = nil end -- not what it's showing
+        if same and row.ticket and mouseButton == "RightButton" then ns.Pst.QuickSend(row.ticket, words) end
+        retip(state)
+    end)
+    tooltip(state, function(tip)
+        rowTip(tip, row.ticket)
+        state.says = quickLine(row.ticket)
+        if state.says then tip:AddLine(state.says, 1, 1, 1, true) end
+    end)
+    -- while the cursor rests on it: they arrive, a portal opens, 10 seconds pass
+    local stateWaited = 0
+    state:SetScript("OnUpdate", function(self, elapsed)
+        stateWaited = stateWaited + elapsed
+        if stateWaited < 0.25 then return end
+        stateWaited = 0
+        if GameTooltip.IsOwned and GameTooltip:IsOwned(self) and quickLine(row.ticket) ~= self.says then retip(self) end
+    end)
+    -- "sent" for a moment over the status, whose words keep their place under it
+    row.sent = label(state, "GameFontHighlightSmall", "CENTER")
+    row.sent:SetPoint("CENTER", 0, 0)
+    row.sent:SetText("sent")
+    row.sent:SetTextColor(0.25, 1, 0.25)
+    row.sent:Hide()
+    row.state = state
+
     local remove = flatButton(row, "x")
     remove:SetSize(18, 18)
     remove:SetPoint("RIGHT", -4, 0)
@@ -843,7 +973,8 @@ local function createRow(index)
     fill:SetPoint("RIGHT", -25, 0)
     watchPress(fill, row)
     fill:SetScript("OnClick", function(_, mouseButton)
-        if not samePress(fill, row, mouseButton) or fill.invitedAt and GetTime() - fill.invitedAt < 0.4 then
+        local same, _, _, goods = samePress(fill, row, mouseButton)
+        if not same or fill.invitedAt and GetTime() - fill.invitedAt < 0.4 then
             return -- or a double-click on Invite: this row may be someone else's by the second one
         elseif row.ticket and row.ticket.demo then
             return -- a sample row: nothing to do
@@ -852,8 +983,10 @@ local function createRow(index)
         elseif row.ticket and row.ticket.pstOnly then
             fill.invitedAt = GetTime()
             ns.Shop.InvitePst(row.ticket)
+        elseif row.ticket and goods ~= goodsButton(row.ticket) then
+            retip(fill) -- an order came or was filled during the click: the button is another one now
         elseif row.ticket then
-            ns.Shop.FillOrder(row.ticket)
+            ns.Shop.FillOrder(ns.Shop.WaterButton(row.ticket) or row.ticket)
             retip(fill)
         end
     end)
@@ -868,10 +1001,11 @@ local function createRow(index)
             tip:AddLine("With no room they go on the waiting list. The row goes after 3 minutes.", 0.8, 0.8, 0.8, true)
             return
         end
-        if not (row.ticket and row.ticket.order) then
+        local entry = ns.Shop.WaterButton(row.ticket) or row.ticket
+        if not (entry and entry.order) then
             return
         end
-        for index, line in ipairs(ns.Shop.OrderTooltip(row.ticket)) do
+        for index, line in ipairs(ns.Shop.OrderTooltip(entry)) do
             if index == 1 then
                 tip:SetText(line[1], 1, 1, 1)
             else
@@ -894,7 +1028,7 @@ local function createRow(index)
     tooltip(row, function(tip)
         rowTip(tip, row.ticket)
     end)
-    for _, frame in ipairs({ row, dest, remove, fill }) do hoverRow(row, frame) end
+    for _, frame in ipairs({ row, dest, state, remove, fill }) do hoverRow(row, frame) end
 
     rows[index] = row
     return row
@@ -1016,6 +1150,11 @@ local function rowEntries()
         list[#list + 1] = entry
     end
     return list
+end
+
+-- Shift held, without Ctrl or Alt.
+local function onlyShift()
+    return IsShiftKeyDown and IsShiftKeyDown() and not (IsControlKeyDown and IsControlKeyDown()) and not (IsAltKeyDown and IsAltKeyDown()) or false
 end
 
 ---------------------------------------------------------------------------
@@ -1202,6 +1341,7 @@ local function createSupplyButton(kind, title, x)
     tooltip(button, function(tip)
         tip:SetText(title .. " in your bags", 1, 1, 1)
         tip:AddLine("Left-click: see every rank and how many you have", 0.8, 0.8, 0.8, true)
+        tip:AddLine("Shift + left-click: conjure the best " .. kind .. " you know", 0.8, 0.8, 0.8, true)
         tip:AddLine("Right-click: announce the " .. kind .. " you have for sale", 0.8, 0.8, 0.8, true)
         local text, why = ns.Shop.SupplyNow(kind)
         button.says = (text or "") .. "|" .. (why or "")
@@ -1221,6 +1361,41 @@ local function createSupplyButton(kind, title, x)
     end)
     return button
 end
+
+-- Shift + left-click on Food or Water conjures the best rank you know
+-- (2.11.0). Only a secure button can cast, so one lies over each; every other
+-- click it gets goes on to the button under it. The spell is set out of
+-- combat and stays for the fight. Made out of combat: until then (a bar built
+-- mid-fight) the plain button is there on its own.
+local conjure = {} -- [kind] = the button over it
+local function setConjure()
+    if not supply.food or InCombatLockdown() then return end
+    for kind, name in pairs({ food = "WootyPortalsConjureFood", water = "WootyPortalsConjureWater" }) do
+        local button, under = conjure[kind], supply[kind]
+        if not button then
+            button = CreateFrame("Button", name, bar, "SecureActionButtonTemplate")
+            button:SetAllPoints(under)
+            button:SetFrameLevel(under:GetFrameLevel() + 2)
+            button:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+            button:SetAttribute("useOnKeyDown", false)
+            button:SetAttribute("shift-type1", "spell")
+            button:SetScript("PostClick", function(_, mouseButton)
+                if mouseButton == "LeftButton" and onlyShift() then return end -- that click cast it
+                under:GetScript("OnClick")(under, mouseButton)
+            end)
+            button:SetScript("OnEnter", function() under:GetScript("OnEnter")(under) end)
+            button:SetScript("OnLeave", function() under:GetScript("OnLeave")(under) end)
+            local highlight = button:CreateTexture(nil, "HIGHLIGHT")
+            highlight:SetAllPoints()
+            highlight:SetColorTexture(1, 1, 1, 0.10)
+            button:SetHighlightTexture(highlight)
+            conjure[kind] = button
+        end
+        setAttribute(button, "shift-spell1", ns.Shop.BestConjure(kind))
+    end
+end
+
+UI.LearnedConjure = setConjure -- a new rank learnt (UI.LayoutPortals, above)
 
 function UI.RefreshSupply()
     if not bar then
@@ -1247,6 +1422,7 @@ function UI.RefreshSupply()
             or "|cffffffff"
         setLayoutText(supply.runes, "Runes  " .. color .. runes .. "|r")
     end
+    setConjure()
     if reflowBar() then
         applyNames()
     elseif menu and menu:IsShown() then
@@ -1281,7 +1457,9 @@ local function createNameButton(index)
             return
         end
         local ticket = rows[index] and rows[index].ticket -- the row as it is now
-        if mouseButton == "RightButton" then
+        if mouseButton == "RightButton" and onlyShift() then
+            ns.Shop.WhisperTo(ticket)
+        elseif mouseButton == "RightButton" then
             ns.Shop.TradeWith(ticket)
         elseif mouseButton == "LeftButton" and self.who then
             -- who the click really went to: whoever holds the unit now (units
@@ -1302,6 +1480,7 @@ local function createNameButton(index)
         if rowTip(tip, rows[index] and rows[index].ticket) then
             tip:AddLine("Left-click: target", 0.8, 0.8, 0.8)
             tip:AddLine("Right-click: open trade", 0.8, 0.8, 0.8)
+            tip:AddLine("Shift + right-click: whisper them", 0.8, 0.8, 0.8)
         end
     end)
     -- the row under it lights too (only its colour: nothing secure changes)
@@ -1622,10 +1801,11 @@ layoutOnce = function()
     PORTAL_H = PORTAL + badgeH + 6
     local portals = 0
     for _, city in ipairs(ns.myPortals or {}) do if city.known then portals = portals + 1 end end
-    WIDTH = math.max(WIDTH, 16 + portals * (PORTAL + 6) - 6)
-    local _, emptyH = measure("GameFontDisableSmall", bar.empty:GetText(), WIDTH - 16)
+    local spare = knowsEvocation() and PORTAL + 6 or 0 -- the Evocation button's place (2.11.0)
+    WIDTH = math.max(WIDTH, 16 + portals * (PORTAL + 6) - 6 + spare)
+    local _, emptyH = measure("GameFontDisableSmall", bar.empty:GetText(), WIDTH - 16 - spare)
     if portals == 0 then
-        bar.empty:SetWidth(WIDTH - 16)
+        bar.empty:SetWidth(WIDTH - 16 - spare)
         bar.empty:SetWordWrap(true)
         PORTAL_H = math.max(PORTAL_H, emptyH + 12)
     end
@@ -1673,6 +1853,11 @@ layoutOnce = function()
     end
     bar.empty:ClearAllPoints()
     bar.empty:SetPoint("TOPLEFT", 8, -(HEADER + 12))
+    if evocation then
+        evocation:SetSize(PORTAL, PORTAL)
+        evocation:ClearAllPoints()
+        evocation:SetPoint("TOPRIGHT", bar, "TOPRIGHT", -8, -(HEADER + 6))
+    end
     for _, entry in ipairs({ { supply.food, 8, foodW }, { supply.water, 12 + foodW, waterW } }) do
         entry[1]:ClearAllPoints()
         entry[1]:SetPoint("TOPLEFT", bar, "TOPLEFT", entry[2], -(HEADER + PORTAL_H + 12))
@@ -2072,8 +2257,10 @@ function UI.Refresh()
             row.fill:Show()
             setLayoutText(row.fill.text, "Invite")
         else
-            row.fill:SetShown(order and true or false)
-            setLayoutText(row.fill.text, order and (ns.Shop.OrderReady(ticket) and "Fill" or ns.Shop.OrderShort(order)) or "")
+            local water = ns.Shop.WaterButton(ticket) -- everyone else in your group (2.11.0)
+            row.fill:SetShown(order and true or water ~= nil)
+            setLayoutText(row.fill.text, (order or water) and (ns.Shop.OrderReady(ticket) and "Fill" or water and "Water" or ns.Shop.OrderShort(order)) or "")
+            order = order or water
         end
         if order and not ticket.whereOnly then
             retip(row.fill) -- "open a trade" becomes "put in N stacks" under a resting cursor
@@ -2085,6 +2272,10 @@ function UI.Refresh()
         local fill, edge = UI.TagColors(r, g, b)
         row.tag:SetColorTexture(unpack(fill))
         row.tagEdge:SetColorTexture(unpack(edge))
+        local sent = ns.Pst.JustSent(ticket)
+        row.sent:SetShown(sent)
+        row.status:SetAlpha(sent and 0 or 1)
+        retip(row.state)
         row:Show()
     end
     for index = #tickets + 1, #rows do
@@ -2251,6 +2442,8 @@ function UI.AfterCombat()
     if menu and menu:IsShown() then
         fillMenu()
     end
+    setConjure()
+    UI.CheckEvocation()
     UI.Refresh() -- gives the next-portal key a change that came in combat
 end
 
