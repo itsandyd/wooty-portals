@@ -872,10 +872,10 @@ end
 -- Inviting: the checks every invite passes, the invite itself, and buyers
 -- who are still in someone else's group
 ---------------------------------------------------------------------------
--- Customers at once: the raid's own number while Raid when full is on, so a
--- raid isn't held to a party's.
+-- Customers at once: the raid's own number in any raid, however it became one
+-- (2.12.2), and in a party too while Raid when full is on.
 function Shop.Limit()
-    if ns.db.raidWhenFull then
+    if ns.db.raidWhenFull or IsInRaid() then
         return tonumber(ns.db.raidMax) or 10
     end
     return ns.db.maxTickets

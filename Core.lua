@@ -2,7 +2,7 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.12.1"
+ns.VERSION = "2.12.2"
 -- How many chat channels a character can be in: the game's own number, or 20 if it
 -- doesn't give a sensible one.
 local chatConstants = type(Constants) == "table" and Constants.ChatFrameConstants
@@ -15,6 +15,10 @@ ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.12.2",
+        { mage = "Fixed: in a raid you lead, Wooty stopped inviting at your party's limit and told the next person your party was full. Now it invites up to 10 customers, or the number you set for Customers at once in a raid in Settings > Targeting. If your party becomes a raid while people are waiting, they're invited right away, in order. There's nothing to set up." },
+    },
     {
         version = "2.12.1",
         "Fixed: in 10 or more chat channels, Wooty stopped joining its own channels and told you 10 was the game's limit. The game allows more, so Wooty now joins up to the game's own number, 20. There's nothing to set up.",
@@ -483,7 +487,7 @@ local DEFAULTS = {
 
     maxTickets = 4,
     raidWhenFull = false, -- a full party you lead becomes a raid when people are waiting (messages then go to raid chat)
-    raidMax = 10, -- customers at once while raidWhenFull is on; maxTickets is ignored then
+    raidMax = 10, -- customers at once in a raid, and in a party too while raidWhenFull is on; maxTickets is ignored then
     inviteCooldown = 120,
     declineCooldown = 600, -- seconds before re-inviting someone who said no, never answered, or left from another city
     -- seenVersion (no default): the version whose What's new was seen; none = updated from a version without What's new

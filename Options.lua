@@ -531,10 +531,10 @@ local function buildTargeting(page)
     check(page, "Whispers and /say: a city name on its own is enough", db, "destinationOnly", 1,
         "Someone whispering just \"UC\" or \"inv\" gets an invite.")
     newLine(page, 12)
-    slider(page, "Customers at once", db, "maxTickets", 1, 4, 1, 0.5)
+    slider(page, "Customers at once in a party", db, "maxTickets", 1, 4, 1, 0.5)
     slider(page, "Customers at once in a raid", db, "raidMax", 5, 39, 1, 0.5)
     check(page, "Turn my party into a raid when it's full and people are waiting", db, "raidWhenFull", 1,
-        "|cffff8040In a raid, customers can't complete most quests, and your messages go to raid chat instead of party chat.|r While this is on, Customers at once is ignored and Customers at once in a raid counts instead. You need to lead the party. Off by default.")
+        "|cffff8040In a raid, customers can't complete most quests, and your messages go to raid chat instead of party chat.|r The raid number above is used in any raid you lead. Tick this and it's used in your party too, instead of the party number. You need to lead the party. Off by default.")
     newLine(page, 12)
     slider(page, "Seconds before re-inviting the same player", db, "inviteCooldown", 0, 600, 10, 0.5)
     slider(page, "Seconds to wait after a no or no-show", db, "declineCooldown", 0, 1800, 30, 0.5)
