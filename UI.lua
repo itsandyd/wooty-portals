@@ -2259,7 +2259,7 @@ function UI.Refresh()
         else
             local water = ns.Shop.WaterButton(ticket) -- everyone else in your group (2.11.0)
             row.fill:SetShown(order and true or water ~= nil)
-            setLayoutText(row.fill.text, (order or water) and (ns.Shop.OrderReady(ticket) and "Fill" or water and "Water" or ns.Shop.OrderShort(order)) or "")
+            setLayoutText(row.fill.text, (order or water) and (water and "Water" or ns.Shop.OrderReady(ticket) and "Fill" or ns.Shop.OrderShort(order)) or "")
             order = order or water
         end
         if order and not ticket.whereOnly then
@@ -3026,75 +3026,112 @@ end)
 ---------------------------------------------------------------------------
 local counting
 
-local function createCounting()
-    local titleBar, title
-    counting, titleBar, title = dialog("WootyPortalsCountNotice")
+-- A question with a heading, words, two buttons, an x and a line under them.
+-- words: { name, heading, body, yes, no, hint }; yes, no and x: what each click does.
+local function createQuestion(words, yes, no, x)
+    local frame, titleBar, title = dialog(words.name)
 
-    local heading = label(counting, "GameFontNormal")
+    local heading = label(frame, "GameFontNormal")
     heading:SetTextColor(unpack(COLOR.accent))
     heading:SetWordWrap(true)
-    heading:SetText("Count me")
-    local body = label(counting, "GameFontHighlight")
+    heading:SetText(words.heading)
+    local body = label(frame, "GameFontHighlight")
     body:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -8)
     body:SetWordWrap(true)
     body:SetJustifyV("TOP")
     body:SetSpacing(3)
-    body:SetText("Your open shop can now count on the Cities tab. Other Wooty players' add-ons receive your character name, city and Wooty version. The tab only shows a number.")
-    counting.ok = promptButton("OK", tint(0.45), tint(0.6), counting)
-    counting.ok:SetBackdropBorderColor(unpack(COLOR.accent))
-    counting.ok:SetPoint("TOPLEFT", body, "BOTTOMLEFT", 0, -16)
-    counting.ok:SetScript("OnClick", function() ns.Cities.Decide(true) end)
-    counting.off = promptButton("Turn it off", COLOR.panel, COLOR.hover, counting)
-    counting.off:SetPoint("TOPLEFT", counting.ok, "TOPRIGHT", 8, 0)
-    counting.off:SetScript("OnClick", function() ns.Cities.Decide(false) end)
-    counting.close = promptButton("x", COLOR.panel, COLOR.hover, titleBar)
-    counting.close:SetPoint("RIGHT", -7, -1)
-    counting.close:SetScript("OnClick", function() ns.Cities.Decide(true) end)
-    local hint = label(counting, "GameFontHighlightSmall")
-    hint:SetPoint("TOPLEFT", counting.ok, "BOTTOMLEFT", 0, -12)
+    body:SetText(words.body)
+    frame.ok = promptButton(words.yes, tint(0.45), tint(0.6), frame)
+    frame.ok:SetBackdropBorderColor(unpack(COLOR.accent))
+    frame.ok:SetPoint("TOPLEFT", body, "BOTTOMLEFT", 0, -16)
+    frame.ok:SetScript("OnClick", yes)
+    frame.off = promptButton(words.no, COLOR.panel, COLOR.hover, frame)
+    frame.off:SetPoint("TOPLEFT", frame.ok, "TOPRIGHT", 8, 0)
+    frame.off:SetScript("OnClick", no)
+    frame.close = promptButton("x", COLOR.panel, COLOR.hover, titleBar)
+    frame.close:SetPoint("RIGHT", -7, -1)
+    frame.close:SetScript("OnClick", x)
+    local hint = label(frame, "GameFontHighlightSmall")
+    hint:SetPoint("TOPLEFT", frame.ok, "BOTTOMLEFT", 0, -12)
     hint:SetTextColor(unpack(COLOR.dim))
     hint:SetWordWrap(true)
-    hint:SetText("OK or the x turns it on. Escape closes this without an answer. Change it any time on the Cities tab: |cff69ccf0/wooty cities|r")
+    hint:SetText(words.hint)
 
-    function counting.Reflow()
+    function frame.Reflow()
         local titleW, titleH = measure("GameFontNormalLarge", title:GetText())
         local xW, xH = measure("GameFontHighlight", "x")
         local close = math.max(20, xW + 12, xH + 4)
-        local okW, wordH = measure("GameFontHighlight", "Turn it off")
+        local yesW, wordH = measure("GameFontHighlight", words.yes)
+        local okW = math.max(yesW, (measure("GameFontHighlight", words.no)))
         local width = math.max(PROMPT_W, 44 + titleW + 12 + close + 8, (okW + 24) * 2 + 8 + PROMPT_PAD * 2)
         local textW = width - PROMPT_PAD * 2
         local headerH = math.max(PROMPT_TITLE, titleH + 18, close + 8)
-        counting:SetWidth(width)
+        frame:SetWidth(width)
         titleBar:SetHeight(headerH)
-        counting.close:SetSize(close, close)
+        frame.close:SetSize(close, close)
         heading:ClearAllPoints()
         heading:SetPoint("TOPLEFT", PROMPT_PAD, -(1 + headerH + 16))
-        for _, words in ipairs({ heading, body, hint }) do words:SetWidth(textW) end
+        for _, line in ipairs({ heading, body, hint }) do line:SetWidth(textW) end
         local buttonW, buttonH = math.floor((textW - 8) / 2), math.max(28, wordH + 12)
-        counting.ok:SetSize(buttonW, buttonH)
-        counting.off:SetSize(buttonW, buttonH)
-        counting:SetHeight(1 + headerH + 16 + heading:GetStringHeight() + 8 + body:GetStringHeight() + 16 + buttonH + 12
+        frame.ok:SetSize(buttonW, buttonH)
+        frame.off:SetSize(buttonW, buttonH)
+        frame:SetHeight(1 + headerH + 16 + heading:GetStringHeight() + 8 + body:GetStringHeight() + 16 + buttonH + 12
             + hint:GetStringHeight() + 16)
     end
+    return frame
 end
 
 function UI.CountNotice()
-    if not counting then createCounting() end
+    counting = counting or createQuestion({
+        name = "WootyPortalsCountNotice", heading = "Count me", yes = "OK", no = "Turn it off",
+        body = "Your open shop can now count on the Cities tab. Other Wooty players' add-ons receive your character name, city and Wooty version. The tab only shows a number.",
+        hint = "OK or the x turns it on. Escape closes this without an answer. Change it any time on the Cities tab: |cff69ccf0/wooty cities|r",
+    }, function() ns.Cities.Decide(true) end, function() ns.Cities.Decide(false) end, function() ns.Cities.Decide(true) end)
     counting.Reflow()
     counting:Show()
 end
 
-function UI.CountNoticeShown()
-    return counting ~= nil and counting:IsShown() and true or false
+-- "Let customers see you in Find a mage?" (2.12.0): only Yes, list me is a yes.
+-- However else it closes is a no, unless Wooty or a loading screen closed it.
+local listing
+
+function UI.ListQuestion()
+    if not listing then
+        local function no() ns.Cities.DecideListing(false) end
+        listing = createQuestion({
+            name = "WootyPortalsListQuestion", heading = "Let customers see you in Find a mage?", yes = "Yes, list me", no = "No thanks",
+            body = "Wooty tells your customers it finds mages for them. Say yes and they can find you while your shop is open: your name and city. You're also counted on the Cities tab.",
+            hint = "Closing this counts as no. Change it any time on the Cities tab: |cff69ccf0/wooty cities|r",
+        }, function() ns.Cities.DecideListing(true) end, no, no)
+        listing:SetScript("OnHide", function(self)
+            -- still shown: only the whole interface went (Alt+Z), and it comes back with it
+            if self:IsShown() or not self.waiting then return end
+            self.waiting = false
+            ns.Cities.QuestionClosed()
+        end)
+    end
+    listing.Reflow()
+    listing.waiting = true
+    listing:Show()
 end
 
--- Closing it here is no answer by itself.
+-- Either of the two is up.
+function UI.CountNoticeShown()
+    return (counting ~= nil and counting:IsShown() or listing ~= nil and listing:IsShown()) and true or false
+end
+
+-- Closing them here is no answer by itself.
 function UI.HideCountNotice()
     if counting then counting:Hide() end
+    if listing then
+        listing.waiting = false
+        listing:Hide()
+    end
 end
 
 UI.OnFontsChanged(function()
     if counting then counting.Reflow() end
+    if listing then listing.Reflow() end
 end)
 
 ---------------------------------------------------------------------------

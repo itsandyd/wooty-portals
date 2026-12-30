@@ -4434,7 +4434,7 @@ local function tradePartner()
 end
 
 -- Whether a trade with them is open, so a click on their order puts it in
--- (the button then says "Fill") rather than opening one.
+-- (an order's button then says "Fill") rather than opening one.
 function Shop.OrderReady(entry)
     return tradeIsOpen() and entry and trade and trade.target
         and peerKey(trade.target) == peerKey(entry.fullName or entry.name) or false
@@ -4538,11 +4538,30 @@ local function fillCount(entry)
     return math.min(n, #free), missingAll, #free
 end
 
+-- Whether everything they ordered is ready to hand over (2.12.1): the full stacks
+-- Fill would use from your bags, and those already in an open trade with them. One
+-- trade holds six, so six are enough for a bigger order.
+function Shop.OrderStocked(entry)
+    if not (C_Container and C_Container.GetContainerNumSlots) then return true end -- can't count here
+    local inTrade = GetTradePlayerItemInfo and Shop.OrderReady(entry) and tradeHolds(entry) or { water = 0, food = 0 }
+    local want, have = 0, 0
+    for _, kind in ipairs(ORDER_KINDS) do
+        local n = entry.order[kind] or 0
+        want = want + n
+        have = have + math.min(n, inTrade[kind] + #stacksFor(kind, orderCap(entry, kind)))
+    end
+    return have >= math.min(want, 6)
+end
+
 -- The order button's tooltip, as { text, r, g, b } lines: what filling it
 -- would give from the bags, your price each and in all, and what a click
 -- does now: open a trade with them, or put in what's missing.
 function Shop.OrderTooltip(entry)
     local lines = { { Shop.OrderText(entry.order) .. " for " .. entry.name } }
+    if entry.byButton then -- not an order, so it doesn't read like one (2.12.1)
+        lines = { { "Give " .. entry.name .. " water" },
+            { "Not an order. This button is here for every customer in your group.", 0.6, 0.6, 0.6 } }
+    end
     local total = 0
     for _, part in ipairs(orderPlan(entry)) do
         for _, item in ipairs(part.items) do
@@ -4676,7 +4695,7 @@ function Shop.FillOrder(entry)
         end
         local ok = pcall(fillTrade, entry)
         if not ok then
-            ns.Print("Couldn't put the order in. Drag the stacks into the trade yourself.")
+            ns.Print("Couldn't put the " .. (entry.byButton and "water" or "order") .. " in. Drag the stacks into the trade yourself.")
         end
         return
     end
@@ -5054,7 +5073,7 @@ function Shop.JoinedChannels(includeHidden)
         end
     end
     if GetChannelName then -- some channels are missing from the list above; ask slot by slot
-        for slot = 1, 20 do
+        for slot = 1, ns.MAX_CHANNELS do
             local id, name = GetChannelName(slot)
             add(id, name)
         end
@@ -5333,7 +5352,7 @@ end
 -- character. Joined as temporary so nothing stays behind once the addon is
 -- gone; the addon rejoins it at each login while the setting is on.
 ---------------------------------------------------------------------------
-local Channel = { NAME = "WootyPortals", MAX = 10 }
+local Channel = { NAME = "WootyPortals", MAX = ns.MAX_CHANNELS }
 ns.Channel = Channel
 -- this session only: stopped = refused, left by hand, or kicked; no more automatic joins.
 -- prompt = the one-time question is waiting for combat to end; wait and showing
@@ -5402,13 +5421,26 @@ local function stop(message)
 end
 
 local function generalJoined()
-    for slot = 1, 20 do
+    for slot = 1, ns.MAX_CHANNELS do
         local id, name = GetChannelName(slot)
         if type(id) == "number" and id > 0 and type(name) == "string" and name:find("^General") then
             return true
         end
     end
     return false
+end
+
+-- Too early to take a number: /1 or /2 is still free, so General or Trade may be on
+-- its way (2.12.1). Counts in ten channels or more, and after an On call click; a wait
+-- of 90 seconds, as WootyNet's, ends it until both are taken again.
+local function early()
+    local free = false
+    for slot = 1, 2 do
+        local id = GetChannelName(slot)
+        free = free or ns.IsSecret(id) or type(id) ~= "number" or id <= 0
+    end
+    if not free then session.waitedOut = false end
+    return free and not session.waitedOut and (session.both or #Shop.JoinedChannels(true) >= 10)
 end
 
 -- does this chat frame's tab already hold our channel?
@@ -5550,6 +5582,7 @@ function Channel.Join(fromClick)
     if session.stopped or session.joining and (not fromClick or session.joining.fromClick) then
         return
     end
+    if early() then return end -- the wait below, or a later click, joins
     if #Shop.JoinedChannels(true) >= Channel.MAX then
         stop("You're in " .. Channel.MAX .. " chat channels, the game's limit, so Wooty Portals didn't join WootyPortals. Leave one and type /wooty channel on.")
         return
@@ -5596,15 +5629,32 @@ function Channel.OnClick()
     ns.Net.OnClick()
 end
 
+-- Going On call: join now, but never as /1 or /2 before General and Trade are there.
+function Channel.ClickJoin()
+    session.both = Channel.On() and not Channel.Id()
+    if session.both and early() then
+        if not session.needsClick then Channel.Schedule() else session.both = false end -- tried already: a later click
+        return
+    end
+    session.both = false
+    Channel.Join(true)
+end
+
 -- About 10 seconds after login, once General is there so General and Trade
 -- keep /1 and /2. Out in the world without a General, join after a minute anyway.
 function Channel.Schedule()
+    if session.scheduled then return end
+    session.scheduled = true
     local waited = 0
     local function try()
         if not Channel.On() or session.stopped then
+            session.scheduled, session.both = false, false
             return
         end
-        if generalJoined() or waited >= 60 then
+        local wait = early()
+        if waited >= 90 or not wait and (waited >= 60 or generalJoined()) then
+            session.waitedOut = wait
+            session.scheduled, session.both = false, false
             Channel.Join(false)
         else
             waited = waited + 2
@@ -5628,7 +5678,7 @@ function Channel.Set(on)
         session.stopped = false -- the player's own word, so try again
         ns.char.channelShown = false -- and show it in the main chat tab again
         ns.char.channelHinted = false -- with the how-to line again if that fails
-        if generalJoined() then
+        if generalJoined() and not early() then
             Channel.Join(true) -- if already in, this just shows it
         else -- just logged in: wait for General so it keeps /1
             showSoon() -- if already in, show it now
@@ -6558,7 +6608,8 @@ SlashCmdList["WOOTYPORTALS"] = function(input)
             ns.Print("Sharing data with other Wooty players in the background (hidden WootyNet channel). /wooty net off stops it.")
         elseif state == "off" then
             ns.Print("Background sharing with other Wooty players is off. /wooty net on turns it back on."
-                .. (ns.char.countMe and not ns.customerMode and " Count me is still ticked, so your open shop's city can still go to your guild and the WootyPortals channel. To stop that, type /wooty cities and untick it." or ""))
+                .. (ns.char.countMe and not ns.customerMode and " Count me is still ticked, so your open shop's city can still go to your guild and the WootyPortals channel. To stop that, type /wooty cities and untick it."
+                    .. (ns.char.listMe and " List me is ticked too, so customers who get it can still see your name in Find a mage." or "") or ""))
         elseif state == "left" or state:find("^refused") then
             ns.Print("WootyNet isn't joined (" .. state .. "), and Wooty won't try again by itself this session. Type /wooty net on to try now.")
         else

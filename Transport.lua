@@ -261,8 +261,9 @@ schema("V", private, 3, "subject seen level week weekCopper weekTips lifeCopper 
 schema("Z", private, 2, "subject seen")
 -- 2.7.0: the portal city this mage's open shop is in, or "" once it isn't
 -- ("Count me", Cities.lua). It waits behind everything else. quiet: hearing one
--- only reaches a mage's handler. It doesn't make the sender a known peer, who would
--- be sent leaderboard rows and remembered.
+-- only reaches its handler. It doesn't make the sender a known peer, who would
+-- be sent leaderboard rows and remembered. Customers hear them since 2.12.0, for the
+-- open shops in Find a mage; Cities.lua says how a mage who may be listed is marked.
 schema("L", directory, 4, "place version")
 schemas.L.quiet = true
 
@@ -711,7 +712,7 @@ local function receive(prefix, wire, route, raw, _, _, localID, channelName)
     local data = decode(wire, kind)
     if not data then return rejectPacket(kind, "schema") end
     if s.quiet then
-        if ns.customerMode ~= false or not admitQuiet(key, wire) then return end
+        if ns.customerMode == nil or not admitQuiet(key, wire) then return end
         receivedByRoute[path] = (receivedByRoute[path] or 0) + 1
         for _, fn in ipairs(listeners[kind] or {}) do invoke(fn, data, sender, route, raw, path) end
         return

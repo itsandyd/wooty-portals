@@ -280,7 +280,7 @@ end
 local function call(button)
     local pressed = button.pressed
     button.pressed = nil
-    if pressed and (pressed.key ~= button.key or pressed.dest ~= destination or pressed.mode ~= button.mode
+    if pressed and (pressed.key ~= button.key or pressed.dest ~= destination or pressed.mode ~= button.mode or pressed.shop
         or pressed.town ~= button.town or pressed.origin ~= button.origin) then
         status("The listing changed. Choose the mage again.")
         return
@@ -319,6 +319,76 @@ local function call(button)
         end })
     if c.job then status("Call queued for " .. c.name)
     else endCall(c, "Cannot queue the call. Try again shortly.") end
+end
+
+-- Whisper, beside an open shop (2.12.0): the chat box, set to that mage, with a
+-- request in it. The player can edit it and sends it with Enter.
+local function openWhisper(name, text)
+    local open = (ChatFrameUtil and ChatFrameUtil.OpenChat) or ChatFrame_OpenChat
+    if type(open) ~= "function" or not DEFAULT_CHAT_FRAME then return false end
+    local ok, box = pcall(open, nil, DEFAULT_CHAT_FRAME)
+    if not ok or not box then return false end
+    -- The words go in last, so they're never in a box that would say them somewhere else. The box is told who it's for. From "/w First Last Hi" the game would have to guess where the name ends.
+    local player, realm = name:match("^([^%-]+)(%-.+)$")
+    local target = realm and player .. realm:gsub("%s", "") or name
+    local set, right = pcall(function()
+        box:SetAttribute("tellTarget", target)
+        box:SetAttribute("chatType", "WHISPER")
+        if box.UpdateHeader then box:UpdateHeader() elseif ChatEdit_UpdateHeader then ChatEdit_UpdateHeader(box) end
+        return box:GetAttribute("tellTarget") == target and box:GetAttribute("chatType") == "WHISPER"
+    end)
+    if not (set and right) then
+        box:Hide()
+        return false
+    end
+    box.setText = 0 -- nothing else is waiting to go in
+    box:SetText(text)
+    return true
+end
+
+-- What came of a Whisper click. A call that's going keeps its own line.
+local function whisperStatus(text)
+    if active then refresh() else status(text) end
+end
+
+local function whisper(button)
+    local pressed = button.pressed
+    button.pressed = nil
+    if not destination or not button.key then return end
+    if pressed and (pressed.key ~= button.key or pressed.dest ~= destination or not pressed.shop) then
+        whisperStatus("The list changed. Choose the mage again.")
+        return
+    end
+    for _, shop in ipairs(ns.Cities.OpenShops()) do
+        if shop.key == button.key then
+            if not openWhisper(shop.name, "Hi! Could you sell me a portal to " .. destination .. "?") then
+                whisperStatus("Couldn’t open the chat box. Try Whisper again.")
+            else whisperStatus("Edit your whisper in chat, then press Enter to send.") end
+            return
+        end
+    end
+    whisperStatus("That mage is no longer listed.")
+end
+
+-- A row's button now stands for this mage and action, or nobody. If that's a change
+-- under the mouse, its tooltip was about someone else and so may be the click on its
+-- way: the button does nothing until the mouse has left it (or it was hidden). A press
+-- already held is for nobody now, even if the mouse leaves and comes back with it.
+local function bind(b, key, shop)
+    -- a button that's off doesn't notice the mouse arriving, so ask too
+    if (b.key ~= key or b.shop ~= shop) and (b.over or b:IsVisible() and b:IsMouseOver()) then
+        b.moved = true
+        if b.pressed then b.pressed.key = nil end
+        if GameTooltip:IsOwned(b) then GameTooltip:Hide() end
+    end
+    b.key, b.shop = key, shop
+end
+
+-- Who's listed here now, to see whether the finder still shows it.
+local function shopKeys()
+    local keys = {}
+    for i, shop in ipairs(ns.Cities.OpenShops()) do keys[i] = shop.key .. shop.place end
+    return table.concat(keys, "\n")
 end
 
 local function cancel()
@@ -375,7 +445,7 @@ function C.Login()
         observe()
         if finder and finder:IsShown() then
             local state, wait, gate = D.ScanStatus()
-            if state ~= finder.scanState or wait ~= finder.scanWait or gate ~= finder.scanGate then refresh() end
+            if state ~= finder.scanState or wait ~= finder.scanWait or gate ~= finder.scanGate or shopKeys() ~= finder.shopKeys then refresh() end
         end
     end)
     ns.UI.MinimapButton()
@@ -454,7 +524,7 @@ end
 local function publicChannels()
     local channels, community = {}, nil
     if not GetChannelName then return channels end
-    for slot = 1, 20 do
+    for slot = 1, ns.MAX_CHANNELS do
         local ok, id, name = pcall(GetChannelName, slot)
         if ok and not ns.IsSecret(id, name) and id == slot and type(name) == "string" then
             local source = ns.Channel.RequestSource(nil, name)
@@ -603,15 +673,22 @@ local function buildFinder()
         row.name:SetTextColor(unpack(ns.UI.COLOR.accent))
         row.info = label(row, 6, 22, 345)
         row.info:SetWordWrap(true)
-        row.call = button(row, "Call", -6, 0, 98, call, "RIGHT", true)
+        row.call = button(row, "Call", -6, 0, 98, function(b)
+            if b.moved then return end
+            if b.shop then whisper(b) else call(b) end
+        end, "RIGHT", true)
         row.call:SetScript("OnMouseDown", function(b)
-            b.pressed = { key = b.key, dest = destination, mode = b.mode, town = b.town, origin = b.origin }
+            b.pressed = { key = not b.moved and b.key or nil, dest = destination, mode = b.mode, town = b.town, origin = b.origin, shop = b.shop }
         end)
         ns.UI.Tooltip(row.call, function(tip)
             tip:SetText(row.name:GetText())
             tip:AddLine(row.info:GetText(), 1, 1, 1, true)
+            if row.call.shop then tip:AddLine("Opens a whisper you can edit. Nothing is sent until you press Enter.", 1, 1, 1, true) end
             if prefs().previous[row.call.key] then tip:AddLine("Previous ride") end
         end)
+        for script, over in pairs({ OnEnter = true, OnLeave = false, OnHide = false }) do
+            row.call:HookScript(script, function(b) b.over, b.moved = over, false end)
+        end
         f.rows[i] = row
     end
     f.empty = label(f, 14, 103, 458, "GameFontHighlight")
@@ -673,7 +750,7 @@ refresh = function()
     f.scan:SetEnabled(wait == 0)
     local checking = scanFeedback and scanFeedback.checking or state == "searching"
     f.scan:SetText(checking and "Checking…" or wait > 0 and ("Refresh in %ds"):format(wait) or "Refresh offers")
-    f.scanState, f.scanWait, f.scanGate = state, wait, gate
+    f.scanState, f.scanWait, f.scanGate, f.shopKeys = state, wait, gate, shopKeys()
     local height = math.max(24, f.location:GetStringHeight() + 8)
     local controlsTop = 43 + f.location:GetStringHeight() + 8
     local destWidth = controlWidth(220, f.destination:GetText())
@@ -700,18 +777,27 @@ refresh = function()
         preferredMode = nil
     end
     local rows = f.draft and {} or modes[mode]
+    -- On call offers first, then the open shops here (2.12.0). Nobody appears twice.
+    local shown, onCall, shops = {}, {}, 0
+    for _, row in ipairs(rows) do shown[#shown + 1] = row end
+    for _, list in pairs(modes) do for _, row in ipairs(list) do onCall[row.key] = true end end
+    for _, shop in ipairs(f.draft and {} or ns.Cities.OpenShops()) do
+        if not onCall[shop.key] then shown[#shown + 1], shops = { key = shop.key, name = shop.name, town = shop.place, shop = true }, shops + 1 end
+    end
     f.meet:SetShown(not f.draft and #modes["local"] > 0)
     f.pickup:SetShown(not f.draft and #modes.remote > 0)
     f.meet:SetSelected(mode == "local")
     f.pickup:SetSelected(mode == "remote")
     f.form:SetShown(f.draft ~= nil)
     f.openChat:SetEnabled(f.draft and f.draft.channel ~= nil or false)
-    local empty = #rows == 0 and not f.draft and not active
+    local empty = #shown == 0 and not f.draft and not active
     local reason = scanHints[why] or scanHints[gate or state]
-    if #rows > 0 and (state == "unavailable" or state == "throttled") then reason = nil end
+    if #shown > 0 and (state == "unavailable" or state == "throttled") then reason = nil end
     local venue
     if empty then
         local body = destination and ("No mage is on call for " .. destination .. " right now.") or "No matching offer yet."
+        -- shops tell others where they are every few minutes, so an early empty list isn't "nobody"
+        if not reason then body = body .. " No open shop is listed here either. After you log in, the list can take a few minutes to fill." end
         f.empty:SetText(checking and "Checking…" or body)
         if not reason and not checking and (not resting or not ns.MageCalls.IsRemoteTown(town)) then
             if ns.MageCalls.AtDestination("Dalaran", town) then venue = "Pickup in Dalaran is unavailable."
@@ -721,8 +807,8 @@ refresh = function()
     f.empty:SetShown(empty)
     f.write:SetShown(empty and not active and destination ~= nil)
     f.hint:SetText(#rows > 0 and (mode == "remote" and ("Pickup at " .. town)
-        or ("Meet in " .. town)) or venue or "")
-    local pages = math.max(1, math.ceil(#rows / PER_PAGE))
+        or ("Meet in " .. town)) or shops > 0 and ("Open shops in " .. shown[1].town) or venue or "")
+    local pages = math.max(1, math.ceil(#shown / PER_PAGE))
     page = math.max(1, math.min(pages, page))
     f.prev:SetSize(36, height)
     f.next:SetSize(36, height)
@@ -736,35 +822,38 @@ refresh = function()
     local innerWidth = width - 24
     f.empty:SetWidth(innerWidth - 4)
     f.hint:SetWidth(innerWidth - 4)
-    if #rows > 0 then
+    if #shown > 0 then
         local meetWidth = controlWidth(143, "Meet in town")
         f.meet:SetSize(meetWidth, height)
         f.pickup:SetSize(controlWidth(143, "Pick me up"), height)
         placeAt(f.meet, 12, rowsEnd)
         placeAt(f.pickup, f.meet:IsShown() and 18 + meetWidth or 12, rowsEnd)
-        rowsEnd = rowsEnd + height + 8
+        if #rows > 0 then rowsEnd = rowsEnd + height + 8 end
         placeAt(f.hint, 14, rowsEnd)
         rowsEnd = rowsEnd + f.hint:GetStringHeight() + 8
     end
     for i, frame in ipairs(f.rows) do
-        local row = rows[(page - 1) * PER_PAGE + i]
+        local row = shown[(page - 1) * PER_PAGE + i]
+        bind(frame.call, row and row.key, row and row.shop) -- before it hides, which counts as the mouse leaving
         frame:SetShown(row ~= nil)
-        frame.call.key = row and row.key
         if row then
             placeAt(frame, 12, rowsEnd)
             frame:SetWidth(innerWidth)
-            frame.call:SetHeight(height)
-            frame.name:SetWidth(innerWidth - 122)
-            frame.info:SetWidth(innerWidth - 122)
+            local callWidth = row.shop and controlWidth(98, "Whisper") or 98
+            frame.call:SetSize(callWidth, height)
+            frame.name:SetWidth(innerWidth - callWidth - 24)
+            frame.info:SetWidth(innerWidth - callWidth - 24)
             frame.name:SetText((prefs().previous[row.key] and "✓ " or "") .. row.name)
-            frame.info:SetText("On call in " .. row.town .. " · " .. destination)
+            frame.info:SetText(row.shop and "Open shop in " .. row.town .. " · may not sell every portal"
+                or "On call in " .. row.town .. " · " .. destination)
+            frame.call:SetText(row.shop and "Whisper" or "Call")
             local nameHeight = frame.name:GetStringHeight()
             frame.info:ClearAllPoints()
             frame.info:SetPoint("TOPLEFT", 6, -nameHeight - 6)
             frame:SetHeight(math.max(47, nameHeight + frame.info:GetStringHeight() + 10))
             rowsEnd = rowsEnd + frame:GetHeight() + 2
-            frame.call.mode, frame.call.town, frame.call.origin = mode, row.town, town
-            frame.call:SetEnabled(not active and not IsInGroup())
+            frame.call.mode, frame.call.town, frame.call.origin = not row.shop and mode or nil, row.town, town
+            frame.call:SetEnabled(row.shop or not active and not IsInGroup())
         end
     end
     if empty then
@@ -789,7 +878,7 @@ refresh = function()
         rowsEnd = rowsEnd + f.form:GetHeight()
     end
     local grouped = IsInGroup()
-    local statusText = message or (not checking and reason) or (grouped and "Leave your current group before calling a mage." or "")
+    local statusText = message or (not checking and reason) or (grouped and (#rows > 0 or shops == 0) and "Leave your current group before calling a mage." or "")
     f.status:SetWidth(innerWidth - 4)
     f.status:SetText(statusText)
     f.status:SetShown(statusText ~= "")

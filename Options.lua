@@ -830,8 +830,8 @@ local function buildMessages(page)
     note(page, "The whisper when you right-click \"where to?\" on a row. Only a click sends it.", true)
     messageField(page, "whereTo")
     note(page, "Quick messages: right-click a customer's status on the bar to whisper them the first of these that fits. The status tooltip shows it first. Only a click sends one, and the same words go to a person at most once every 10 seconds. %name%, %destination%, %location% and %price% work here; a sentence with %price% is left out for prepaid customers.", true)
-    for _, quick in ipairs({ { "quickWait", "They're on the waiting list, or with you and waiting for a portal" }, { "quickWhere", "They're in your group, but somewhere else" },
-                             { "quickUp", "They're with you and their portal is open" }, { "quickTrade", "They're with you and ordered food or water" } }) do
+    for _, quick in ipairs({ { "quickWait", "They're on the waiting list, or with you and waiting for a portal or their order" }, { "quickWhere", "They're in your group, but somewhere else" },
+                             { "quickUp", "They're with you and their portal is open" }, { "quickTrade", "They're with you and all the food and water they ordered is ready" } }) do
         note(page, quick[2] .. ":", true)
         messageField(page, quick[1])
     end
@@ -1623,11 +1623,16 @@ local function buildCities(page)
     newLine(page, 8)
     local refresh
     local box = check(page, "Count me: show other Wooty mages which city my open shop is in", ns.char, "countMe", 1, nil, ns.Cities.Decide)
+    local listBox
     ns.Cities.OnDecided = function()
         box.Refresh()
+        listBox.Refresh()
         refresh()
     end
-    note(page, "A notice asks about it when you open your shop: OK or its x turns this on. Nothing is sent until then, or until you tick this yourself. To turn it off, untick it. Other Wooty players' add-ons receive your character name, the city your shop is open in and your Wooty version, while it's open. The list only shows a number. It's sent as hidden add-on messages to your guild, WootyNet and the WootyPortals channel (those you're in): once your shop has been open with this ticked for a minute in a city on this list, then about every 4 minutes. When you close it, go On call, leave the city or untick this, they're told to stop counting you. If that doesn't reach them, or you log out, they can go on counting you for up to 9 minutes. This character only.", true) -- not part of the box, so a click on it changes nothing
+    note(page, "A notice asks about it when you open your shop: OK or its x turns this on. Nothing is sent until then, or until you tick this or List me yourself. To turn it off, untick it. Other Wooty players' add-ons receive your character name, the city your shop is open in and your Wooty version, while it's open. The list only shows a number. It's sent as hidden add-on messages to your guild, WootyNet and the WootyPortals channel (those you're in): once your shop has been open with this ticked for a minute in a city on this list, then about every 4 minutes. When you close it, go On call, leave the city or untick this, they're told to stop counting you. If that doesn't reach them, or you log out, they can go on counting you for up to 9 minutes. This character only.", true) -- not part of the box, so a click on it changes nothing
+    newLine(page, 8)
+    listBox = check(page, "List me: show customers in the same city my open shop, by name, in Find a mage", ns.char, "listMe", 1, nil, ns.Cities.DecideListing)
+    note(page, "Wooty asks about it once when you open your shop, and only Yes, list me or ticking this turns it on. It adds a \"may be listed\" mark to the Count me message above, so ticking this ticks Count me too, and unticking Count me unticks this. Customers see your name while they're in the same city as your open shop, if it's a city on this list, but not which portals you sell. Untick it and the next message takes you off their list, while Count me goes on. If a message doesn't reach them, or you log out, your name can stay for up to 9 minutes. This character only.", true)
     newLine(page, 8)
     note(page, "Buyers: people Wooty heard ask for a portal in the last hour, counted once each. It listens to /say, /yell and the channels you've joined, except LocalDefense, even ones hidden from your chat window. Whispers, party, raid and guild chat, pickup requests and players you've blocked don't count. If they say they're in a city on this list, they count there. Otherwise people in General, /say and /yell count for the city you're in, if any, and people in other channels who name another place are left out.", true)
     local listened = { (note(page, "", true)) }

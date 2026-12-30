@@ -582,7 +582,7 @@ function M.SetOnCall(on, openingShop)
         Shop.SetOpen(false)
     end
     if on then
-        ns.Channel.Join(true) -- use the shift click for the character’s enabled channel
+        ns.Channel.ClickJoin() -- use the shift click for the character’s enabled channel
         ns.Net.ClickJoin() -- and for the hidden data channel, if a timer couldn't join it
         ns.recentAsk, ns.invitedBy = {}, nil
         ns.RefreshPortals()

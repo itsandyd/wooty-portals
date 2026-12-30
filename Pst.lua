@@ -240,7 +240,7 @@ local function quickKey(entry)
     if entry.place then return "quickWhere" end
     if not entry.seenNear then return nil end -- not with you yet, as far as the game says
     if ns.Shop.PortalUp(entry) then return "quickUp" end
-    if ns.db.orders and entry.order then return "quickTrade" end
+    if ns.db.orders and entry.order then return ns.Shop.OrderStocked(entry) and "quickTrade" or "quickWait" end
     return not ns.Shop.GoodsOnly(entry) and "quickWait" or nil
 end
 

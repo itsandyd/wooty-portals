@@ -24,9 +24,9 @@ end
 
 -- The city on the list a town name belongs to, or nil. Offers and
 -- MageCalls.PickupTown name Theramore by its settlement.
-local function listedCity(town)
+local function listedCity(town, cities)
     if not town then return nil end
-    for _, city in ipairs(ns.myPortals or {}) do
+    for _, city in ipairs(cities or ns.myPortals or {}) do
         if town == city.key or town == ns.MageCalls.SettlementNames[city.key] then return city.key end
     end
 end
@@ -118,6 +118,12 @@ end
 -- Open shops (2.7.0): the "L" message. A mage with "Count me" on tells the
 -- guild, WootyNet and the WootyPortals channel which listed city their open
 -- shop is in, then "" when it isn't there any more.
+--
+-- 2.12.0: a mage who said yes to "Let customers see you in Find a mage?" is marked
+-- "may be listed", by one leading zero on the version: "02.12.0" for "2.12.0". It looks
+-- odd, but 2.8.2 to 2.11.0 throw away a message with a field they don't know, and
+-- would stop counting that mage. They read this one as before, and never use the
+-- version. Mages' add-ons count both kinds alike; customers' keep only marked ones.
 ---------------------------------------------------------------------------
 local SETTLE, SHOP_TTL, MAX_SHOPS, LATE, CLOSED_GAP = 60, 540, 256, 30, 45
 
@@ -129,25 +135,44 @@ local shops = {}
 -- late on another route, so a city this soon after isn't news: a mage's own
 -- add-on leaves longer than this between the two (CLOSED_GAP).
 local ended = {}
+-- Customers only: [T.Key] = { at, path } of the last message without the mark. A marked copy
+-- soon after it on another route is an older one that came late.
+local unlisted = {}
 
 local function shopEnded(key)
-    if ns.customerMode ~= false then return end
     shops[key], ended[key] = nil, GetTime()
+end
+
+-- Exactly one leading zero on a version that's fine without it.
+local function mayBeListed(version)
+    local major, minor, patch = version:match("^0([1-9]%d*)%.(%d+)%.(%d+)$")
+    return major ~= nil and (minor == "0" or minor:sub(1, 1) ~= "0") and (patch == "0" or patch:sub(1, 1) ~= "0")
 end
 
 local function forgetShops(now)
     for key, at in pairs(ended) do
         if now - at >= LATE then ended[key] = nil end
     end
+    for key, last in pairs(unlisted) do
+        if now - last.at >= LATE then unlisted[key] = nil end
+    end
     for key, shop in pairs(shops) do
         if now - shop.at >= SHOP_TTL or ns.Shop.IsBlocked(shop.name) then shops[key] = nil end
     end
 end
 
-ns.Transport.On("L", function(fields, sender)
+ns.Transport.On("L", function(fields, sender, _, _, path)
     local key, now = ns.Transport.Key(sender), GetTime()
     if fields.place == "" then shopEnded(key); return end
     if ended[key] and now - ended[key] < LATE then return end -- checks can pause for a loading screen
+    if ns.customerMode then
+        local last = unlisted[key]
+        if not mayBeListed(fields.version) then
+            shops[key], unlisted[key] = nil, { at = now, path = path }
+            return
+        end
+        if last and now - last.at < LATE and last.path ~= path then return end
+    end
     if not shops[key] then
         forgetShops(now)
         local oldest, count = nil, 0
@@ -171,13 +196,14 @@ end
 local spot, spotAt
 local closedAt -- when a "closed" last went out, on any route
 local refusedAt -- when one was last refused; it may have arrived all the same
--- What each route's listeners were last told: [route] = { city, on, sure, at, untilAt, again, guild }.
+-- What each route's listeners were last told: [route] = { city, on, sure, at, untilAt, again, guild, listed }.
 -- on: they may be counting you, in this city, until untilAt. sure: the game took
 -- the last message, at that time. again: when to repeat it. guild: which one.
 -- city "?": a new city was refused, so they may have that one or the one before it.
+-- listed: customers may be showing you in Find a mage (true or nil).
 local told = {}
 local jobs = {} -- [route] = the one message in the queue
-local failed = {} -- [route] = { place, untilAt }: it didn't go out; when to try it again
+local failed = {} -- [route] = { place, listed, untilAt }: it didn't go out; when to try it again
 local lost = {} -- [route] = how often the channel was lost, so a late answer about a message is known to be old
 
 -- What others may still be counting is kept for a /reload, for this character, and
@@ -185,7 +211,7 @@ local lost = {} -- [route] = how often the channel was lost, so a late answer ab
 local function save(route)
     if type(ns.char.counted) ~= "table" then ns.char.counted = {} end
     local last = told[route]
-    ns.char.counted[route] = last and last.on and { city = last.city, guild = last.guild,
+    ns.char.counted[route] = last and last.on and { city = last.city, guild = last.guild, listed = last.listed,
         untilAt = time() + math.ceil(last.untilAt - GetTime()) } or nil
 end
 
@@ -198,7 +224,7 @@ local function restore()
         local left = type(saved.untilAt) == "number" and saved.untilAt - time() or 0
         if left > 0 and left <= SHOP_TTL + 1 and type(saved.city) == "string" and (ns.CityByKey[saved.city] or saved.city == "?")
             and (route ~= "GUILD" or type(saved.guild) == "string") then
-            told[route] = { city = saved.city, guild = saved.guild, on = true, at = 0, untilAt = GetTime() + left, again = 0 }
+            told[route] = { city = saved.city, guild = saved.guild, listed = saved.listed and true or nil, on = true, at = 0, untilAt = GetTime() + left, again = 0 }
             save(route)
         end
     end
@@ -235,31 +261,34 @@ local function lastTold(route)
 end
 
 -- What this route's listeners should hear now: a city, "" to stop counting you,
--- or nil for nothing. Asked again just before each message goes out.
+-- or nil for nothing. Then whether customers may list you there: only after
+-- "Yes, list me". Asked again just before each message goes out.
 local function wanted(route)
     if not look() then return nil end
     if route == "GUILD" and not guildName() then return nil end -- which guild would hear it?
     local last, now = lastTold(route), GetTime()
-    if spot and now - spotAt >= SETTLE and now - (closedAt or -CLOSED_GAP) >= CLOSED_GAP then return spot end
+    local listed = ns.char and ns.char.listMe == true or nil
+    if spot and now - spotAt >= SETTLE and now - (closedAt or -CLOSED_GAP) >= CLOSED_GAP then return spot, listed end
     if not last or not last.on or now >= last.untilAt then return nil end
-    if spot and last.city == spot then return nil end -- back within the minute, or just reloaded: still right
+    if spot and last.city == spot and (listed or not last.listed) then return nil end -- back within the minute, or just reloaded: still right
     return ""
 end
 
-local function retryLater(route, place)
-    failed[route] = { place = place, untilAt = GetTime() + 15 }
+local function retryLater(route, place, listed)
+    failed[route] = { place = place, listed = listed, untilAt = GetTime() + 15 }
 end
 
-local function send(route, place)
-    local job = { place = place }
+local function send(route, place, listed)
+    local job = { place = place, listed = listed }
     local before, guild -- lost[route] and the guild as it went out
     jobs[route] = job
-    job.handle = ns.Transport.Send("L", { place = place, version = ns.VERSION }, route == "GUILD" and "GUILD" or "CHANNEL", nil, {
+    job.handle = ns.Transport.Send("L", { place = place, version = (listed and "0" or "") .. ns.VERSION }, route == "GUILD" and "GUILD" or "CHANNEL", nil, {
         skip = route ~= "GUILD" and { [route == "NET" and "CHANNEL" or "NET"] = true } or nil,
         sync = true,
         valid = function()
             before, guild = lost[route], route == "GUILD" and guildName() or nil
-            return wanted(route) == place
+            local now, may = wanted(route)
+            return now == place and may == listed
         end,
         done = function(sent, reason)
             if jobs[route] == job then jobs[route] = nil end
@@ -274,20 +303,21 @@ local function send(route, place)
                     save(route)
                 end
             elseif sent or reason == "refused" then -- a refusal isn't proof that nobody got it
-                local mixed = not sent and last and last.guild == guild and last.on and last.city ~= place
+                local had = not sent and last and last.guild == guild and last.on and last -- what they may still have
+                local mixed = had and had.city ~= place
                 -- too soon after a "closed" that may have arrived, it may not have counted: say it again early
                 local early = now - (refusedAt or -CLOSED_GAP) < CLOSED_GAP
-                told[route] = { city = mixed and "?" or place, guild = guild, on = true, sure = sent, at = now,
+                told[route] = { city = mixed and "?" or place, guild = guild, listed = listed or had and had.listed or nil, on = true, sure = sent, at = now,
                     untilAt = now + SHOP_TTL, again = now + (early and CLOSED_GAP or 225 + math.random(0, 25)) }
                 save(route)
             end
             -- "route": it went away first, and is told as soon as it's back
-            if not sent and reason ~= "cancelled" and reason ~= "stale" and reason ~= "route" then retryLater(route, place) end
+            if not sent and reason ~= "cancelled" and reason ~= "stale" and reason ~= "route" then retryLater(route, place, listed) end
         end,
     })
     if not job.handle then
         jobs[route] = nil
-        retryLater(route, place)
+        retryLater(route, place, listed)
     end
 end
 
@@ -299,19 +329,20 @@ function Cities.CheckShare()
             told[route] = nil
             save(route)
         end
-        local place, job, last, miss = wanted(route), jobs[route], lastTold(route), failed[route]
-        if job and job.place ~= place then
+        local place, listed = wanted(route)
+        local job, last, miss = jobs[route], lastTold(route), failed[route]
+        if job and (job.place ~= place or job.listed ~= listed) then
             jobs[route] = nil
             ns.Transport.Cancel(job.handle)
             job = nil
         end
-        if place and not job and not (miss and miss.place == place and now < miss.untilAt)
-            and not (last and last.on and last.sure and last.city == place and now < last.again) and ns.Transport.CanSendNow() then
+        if place and not job and not (miss and miss.place == place and miss.listed == listed and now < miss.untilAt)
+            and not (last and last.on and last.sure and last.city == place and last.listed == listed and now < last.again) and ns.Transport.CanSendNow() then
             if not routes then
                 routes = ns.Transport.ChannelLabels()
                 routes.GUILD = IsInGuild and IsInGuild() or nil
             end
-            if routes[route] then send(route, place) end
+            if routes[route] then send(route, place, listed) end
         end
     end
 end
@@ -331,22 +362,28 @@ end)
 -- character, the first time they open their shop. Until they answer nothing is
 -- sent. Closed without an answer, it's back the next time the shop opens; put
 -- away by Wooty itself, for a fight or another of its windows, once that's over.
+--
+-- The question (2.12.0): "Let customers see you in Find a mage?", also once per
+-- character and only once the notice is answered. Yes, list me is the only yes.
+-- No thanks, the x, Escape and anything else that closes it are no.
 ---------------------------------------------------------------------------
-local askWanted = false
+local askWanted = false -- the notice, or the question after it
 local askFrom = math.huge -- GetTime(): the game closes every window as the world appears, and What's new comes 3 s after that
+
+local function answered() return ns.char.countMeAsked and ns.char.listMeAsked end
 
 local function tryAsk()
     if not askWanted then return end
-    if ns.char.countMeAsked or not ns.open then askWanted = false; return end
+    if answered() or not ns.open then askWanted = false; return end
     local UI = ns.UI
     if not UI.CountNotice or GetTime() < askFrom or next(loading) or InCombatLockdown() or not UIParent:IsShown()
         or UI.WhatsNewShown() or UI.ChannelPromptVisible() or ns.Options.InUse and ns.Options.InUse() then return end -- one window at a time
     askWanted = false
-    UI.CountNotice()
+    if ns.char.countMeAsked then UI.ListQuestion() else UI.CountNotice() end
 end
 
 function Cities.AskSoon()
-    if ns.customerMode ~= false or not ns.char or ns.char.countMeAsked or not ns.open then return end
+    if ns.customerMode ~= false or not ns.char or answered() or not ns.open then return end
     askWanted = true
     tryAsk()
 end
@@ -359,13 +396,36 @@ function Cities.StandAside()
     end
 end
 
--- Their answer: the notice's, or the tick box's.
-function Cities.Decide(on)
-    ns.char.countMe, ns.char.countMeAsked = on, true
+local function decided()
     askWanted = false
     if ns.UI.HideCountNotice then ns.UI.HideCountNotice() end
     Cities.CheckShare()
     if Cities.OnDecided then Cities.OnDecided() end -- the Cities tab, if it's been opened
+end
+
+-- Their answer: the notice's, or the tick box's. Not counted is not listed either:
+-- it's the same message.
+function Cities.Decide(on)
+    ns.char.countMe, ns.char.countMeAsked = on, true
+    if not on then ns.char.listMe = false end
+    decided()
+    if answered() or not ns.open then return end
+    askFrom = math.max(askFrom, GetTime() + 2) -- the question comes next, but not under a double click
+    askWanted = true
+end
+
+-- The question's answer, or its tick box's. Yes counts them too, as the question says.
+function Cities.DecideListing(on)
+    ns.char.listMe, ns.char.listMeAsked = on, true
+    if on then ns.char.countMe, ns.char.countMeAsked = true, true end
+    decided()
+end
+
+-- The question closed without a click. The game closes every window around a
+-- loading screen, which isn't an answer; anything else is a no.
+function Cities.QuestionClosed()
+    if next(loading) or GetTime() < askFrom then askWanted = true
+    else Cities.DecideListing(false) end
 end
 
 -- In Trade now? It's only joined in cities. The channel's ID, where the game
@@ -373,7 +433,7 @@ end
 local function inTrade()
     if not GetChannelName then return false end
     local info = C_ChatInfo and C_ChatInfo.GetChannelInfoFromIdentifier
-    for slot = 1, 20 do
+    for slot = 1, ns.MAX_CHANNELS do
         local ok, id, name = pcall(GetChannelName, slot)
         if ok and not ns.IsSecret(id, name) and type(id) == "number" and id > 0 and type(name) == "string" then
             local zoneID
@@ -400,8 +460,9 @@ local function listen(now)
 end
 
 local function tick()
-    if ns.customerMode ~= false then return end
     local now = GetTime()
+    if ns.customerMode then forgetShops(now) end
+    if ns.customerMode ~= false then return end
     forgetOld(now)
     forgetShops(now)
     Cities.CheckShare()
@@ -443,6 +504,21 @@ local function noMages()
     local channel, guild, reason, detail = ns.Transport.OfferRoutes()
     if channel or guild then return nil end
     return WHY[detail] or WHY[reason] or "you're not connected to other Wooty players yet."
+end
+
+-- For Find a mage: the open shops in the city this customer is in now whose mage
+-- may be listed, by name, as { key, name, place }.
+function Cities.OpenShops()
+    local list, city = {}, listedCity(here("SAY"), ns.CITIES)
+    if not ns.customerMode or not city or noMages() then return list end
+    local now = GetTime()
+    forgetShops(now)
+    for key, shop in pairs(shops) do
+        -- 2 s early: the finder looks once a second, and 9 minutes is the most a name may stay
+        if shop.place == city and now - shop.at < SHOP_TTL - 2 then list[#list + 1] = { key = key, name = shop.name, place = city } end
+    end
+    table.sort(list, function(a, b) return a.key < b.key end)
+    return list
 end
 
 -- What the tab shows: cities = { { key, mages (others, each once), you, buyers } } in the

@@ -2,10 +2,10 @@
 -- (leaderboard rows, On call offers and "Count me" shops), so Wooty players find each other
 -- without joining the visible WootyPortals channel. It is joined after login,
 -- kept out of every chat window, never sent visible chat, and left alone when
--- the game's ten-channel limit is reached or the server refuses it; the
+-- the game's channel limit is reached or the server refuses it; the
 -- WootyPortals channel, guild and party routes keep working either way.
 local _, ns = ...
-local Net = { NAME = "WootyNet", MAX = 10 }
+local Net = { NAME = "WootyNet", MAX = ns.MAX_CHANNELS }
 ns.Net = Net
 
 -- state: why we are or aren't in it, for /wooty debug board and calls.
@@ -88,11 +88,11 @@ end
 
 -- The lowest free channel number: the one a join would get.
 local function lowestFree()
-    for slot = 1, 20 do
+    for slot = 1, Net.MAX do
         local id = GetChannelName(slot)
         if ns.IsSecret(id) or type(id) ~= "number" or id <= 0 then return slot end
     end
-    return 21
+    return Net.MAX + 1
 end
 
 -- Time to take a slot: /1 and /2 are taken (General and Trade keep their
@@ -153,8 +153,13 @@ function Net.Join(fromClick, force)
         return
     end
     if session.stopped then return end
+    -- A click got no answer with ten or more channels: the server may allow fewer than
+    -- the game says. Not again by itself until they're in fewer than ten.
+    if session.state == "no answer" and joinedCount() >= 10 then return end
     if session.joining and (not fromClick or session.joining.fromClick) then return end
     if not force and not ready() then
+        -- A timer's try got no answer with ten or more channels: only a click tries again.
+        if session.needsClick and joinedCount() >= 10 then return end
         Net.Schedule() -- too early to take a slot; the wait joins when it's time
         return
     end
@@ -234,7 +239,7 @@ function Net.Set(on)
     if on then
         -- A fresh try: drop an old off, left, refused or full state; a join
         -- still in flight keeps "joining" so its timeout settles it.
-        session.stopped = false
+        session.stopped, session.needsClick = false, false
         -- Already joined stays joined (in lockdown Slot() can't check).
         if session.state ~= "joined" then session.state = session.joining and "joining" or "waiting" end
         Net.Join(true, session.capReached)

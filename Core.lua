@@ -2,13 +2,37 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.11.0"
+ns.VERSION = "2.12.1"
+-- How many chat channels a character can be in: the game's own number, or 20 if it
+-- doesn't give a sensible one.
+local chatConstants = type(Constants) == "table" and Constants.ChatFrameConstants
+local maxChannels = type(chatConstants) == "table" and chatConstants.MaxChatChannels
+ns.MAX_CHANNELS = type(maxChannels) == "number" and maxChannels >= 10 and maxChannels <= 100
+    and maxChannels % 1 == 0 and maxChannels or 20
 -- Wooty's own icon (original art, design/export-logo.cjs): the .toc, the title bar and, if picked, the minimap button
 ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.12.1",
+        "Fixed: in 10 or more chat channels, Wooty stopped joining its own channels and told you 10 was the game's limit. The game allows more, so Wooty now joins up to the game's own number, 20. There's nothing to set up.",
+        { mage = "Fixed: the Water button on a customer's row said \"1 stack of water for\" and their name, as if they'd ordered it. Hover it and it now says it's not an order, and with a trade open it still says Water, not Fill. Real orders look the same as before." },
+        { mage = "Right-clicking the status of a customer who ordered food or water now whispers \"One moment!\" until you have all of it, then \"Trade me!\". Hover the status to see the words first." },
+        { customer = "Fixed: in Find a mage, if a row changed to another mage while you held the mouse button on it, letting go could call or whisper the new mage. Now it does nothing and asks you to choose again." },
+    },
+    {
+        version = "2.12.0",
+        { mage = {
+            text = "Customers can now find your open shop in Find a mage, if you want. When you open your shop, Wooty asks once per character. Yes, list me shows your name to customers in the same city while your shop is open in a city on your Cities tab, and also turns on Count me. No thanks, or closing the question, leaves you off. Nobody is listed without a yes, and an earlier OK to Count me isn't one. What's shared is what Count me already sends: your character name, city and Wooty version, now with a mark that says you may be listed. It goes through your guild, the hidden WootyNet channel and the WootyPortals channel (those you're in). You appear after about a minute. Customers don't see which portals you sell, so they may ask for one you don't have. Closing your shop or leaving the city takes you off; if that message is lost or you log out, your name can stay for up to 9 minutes. To change your answer, tick or untick List me on the Cities tab (type /wooty cities).",
+            button = "Open Cities", open = function() ns.Options.Toggle("cities") end,
+          },
+          customer = {
+            text = "Find a mage now also shows open shops in the city you're in, not only mages who are On call. Click Whisper to open a message asking for the portal you picked; edit it if you like, then press Enter to send. Only mages with Wooty 2.12.0 who agreed to be listed appear. After you log in, the list can take a few minutes to fill, and a mage may have left in the last 9 minutes or not sell that portal. This shares nothing new about you.",
+            button = "Find a mage", open = function() ns.Customer.Open() end,
+          } },
+    },
     {
         version = "2.11.0",
         { mage = {
@@ -130,7 +154,7 @@ ns.NEWS_HISTORY = {
     },
     {
         version = "2.4.1",
-        "If you're in 10 chat channels (the game's limit), Wooty now tells you once that it couldn't join its hidden channel, and the leaderboard warns that you may miss updates. Leave a channel, then type /wooty net on to fix it.",
+        "If you're in too many chat channels, Wooty now tells you once that it couldn't join its hidden channel, and the leaderboard warns that you may miss updates. This note used to say 10 was the limit. The game allows more, and 2.12.1 fixed it.",
     },
     {
         version = "2.4.0",
@@ -562,6 +586,8 @@ local CHAR_DEFAULTS = {
     channelShown = false, -- the channel was added to the main chat tab once
     countMe = false, -- tell other Wooty mages which city the open shop is in (Cities tab, 2.7.0). Since 2.8.2 a notice asks...
     countMeAsked = false, -- ...and this says they've answered it, or ticked or unticked the box themselves
+    listMe = false, -- customers may see this mage's open shop, by name, in Find a mage (2.12.0). Only "Yes, list me" or its box...
+    listMeAsked = false, -- ...and this says they've answered that question, or used its box
     wootyNet = true, -- share data with other Wooty players over the hidden WootyNet channel
 }
 
@@ -652,6 +678,9 @@ function ns.InitDB()
     local counting = WootyPortalsCharDB.countMe == true and (asked == nil or asked == true)
     WootyPortalsCharDB.countMe, WootyPortalsCharDB.countMeAsked = counting, counting or asked == true
     if not counting then WootyPortalsCharDB.counted = nil end
+    -- Listed only with a saved yes, and never while they aren't counted. Without one they're asked.
+    local yes, answered = WootyPortalsCharDB.listMe, WootyPortalsCharDB.listMeAsked == true
+    WootyPortalsCharDB.listMe, WootyPortalsCharDB.listMeAsked = yes == true and answered and counting, answered
     -- Existing characters keep their choice. Only mage shops join by default.
     local mage = select(2, UnitClass("player")) == "MAGE"
     if WootyPortalsCharDB.channel == nil then WootyPortalsCharDB.channel = mage end
