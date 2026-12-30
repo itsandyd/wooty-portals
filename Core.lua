@@ -2,7 +2,7 @@
 local ADDON, ns = ...
 _G.WootyPortals = ns
 
-ns.VERSION = "2.12.2"
+ns.VERSION = "2.12.3"
 -- How many chat channels a character can be in: the game's own number, or 20 if it
 -- doesn't give a sensible one.
 local chatConstants = type(Constants) == "table" and Constants.ChatFrameConstants
@@ -15,6 +15,10 @@ ns.ICON = "Interface\\AddOns\\WootyPortals\\Media\\wooty-portals.tga"
 -- Prepend each release. Plain strings apply to both roles. Role-specific
 -- entries can include a button that opens a setting without changing it.
 ns.NEWS_HISTORY = {
+    {
+        version = "2.12.3",
+        { mage = "The waiting-list whisper now starts \"I'm full right now.\" instead of \"My party's full right now.\", so it's right in a raid too. If you changed that message, yours stays as it is." },
+    },
     {
         version = "2.12.2",
         { mage = "Fixed: in a raid you lead, Wooty stopped inviting at your party's limit and told the next person your party was full. Now it invites up to 10 customers, or the number you set for Customers at once in a raid in Settings > Targeting. If your party becomes a raid while people are waiting, they're invited right away, in order. There's nothing to set up." },
@@ -554,7 +558,7 @@ local DEFAULTS = {
         unpaid = "Hope the trip went well, %name%! If you can spare a few silver for the portal, tips are always appreciated.",
         wrongCity = "Heads up: I'm in %location%, so I can only open portals from here.",
         busy = "No worries if you found a mage! If not, leave your group and I'll invite you again.",
-        queued = "My party's full right now. You're next in line, I'll invite you as soon as a spot opens.",
+        queued = "I'm full right now. You're next in line, I'll invite you as soon as a spot opens.",
         stock = "I also have %stock% if you need any. Pay what you like, just ask!",
         prepaidStatus = "You're prepaid %ends%. %count% so far!", -- the Send status button (2.10.0)
         whereTo = "Where to?", -- a right-click on a row's "where to?" (2.8.0)
@@ -728,6 +732,14 @@ function ns.InitDB()
             ns.db.messages.busy = DEFAULTS.messages.busy
         end
         ns.db.busyDefaults224 = true
+    end
+    -- 2.12.3: the waiting-list whisper no longer says "party", which was wrong in a raid.
+    -- The old default moves to the new one once; any other text stays as set.
+    if not ns.db.queuedDefault2123 then
+        if ns.db.messages.queued == "My party's full right now. You're next in line, I'll invite you as soon as a spot opens." then
+            ns.db.messages.queued = DEFAULTS.messages.queued
+        end
+        ns.db.queuedDefault2123 = true
     end
     -- "already open" was split into an open line and a closing-soon line
     if ns.db.messages.inviteOpen == "Wooty woot! Your portal to %destination% is already open with about %seconds% seconds left, so hurry over. I'm in %location%!" then

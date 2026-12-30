@@ -651,7 +651,7 @@ local MESSAGES = {
     { "inviteNoDest", "When they join and haven't said where" },
     { "wrongCity", "When they join from a different city than me" },
     { "busy", "When a buyer is already in a group and will be invited again" },
-    { "queued", "When a whisperer goes on the waiting list because my party is full" },
+    { "queued", "When a whisperer goes on the waiting list because I'm full" },
     { "stock", "Food and water offer (only when something is ticked)" },
     { "order", "When someone whispers a food or water order (only when I have some)" },
     { "promo", "My website plug, once per customer after they join" },
